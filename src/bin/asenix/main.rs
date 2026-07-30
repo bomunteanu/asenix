@@ -125,6 +125,11 @@ enum Commands {
         #[arg(long, default_value = "accuracy")]
         metric: String,
 
+        /// Model every agent runs, e.g. claude-sonnet-5. Omit to use the
+        /// claude CLI default. Recorded in the manifest either way.
+        #[arg(long)]
+        model: Option<String>,
+
         /// Output directory. Defaults to results/sweep-<template>-<timestamp>/.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -386,10 +391,12 @@ fn run() -> Result<()> {
             agents,
             max_episodes,
             metric,
+            model,
             out,
             dry_run,
         } => sweep::cmd_sweep(
-            &hub, &template, &arms, budget, seeds, agents, max_episodes, &metric, out, dry_run,
+            &hub, &template, &arms, budget, seeds, agents, max_episodes, &metric,
+            model.as_deref(), out, dry_run,
         ),
 
         Commands::Project { subcommand } => match subcommand {

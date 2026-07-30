@@ -68,6 +68,9 @@ pub struct SweepManifest {
     pub agents_per_episode: usize,
     pub max_episodes_per_cell: usize,
     pub metric: String,
+    /// Which model the agents ran. Part of what a result means: the same
+    /// ablation against a different model is a different experiment.
+    pub model: Option<String>,
     /// Recorded so a run against a degraded hub can be identified later rather
     /// than quietly averaged in with valid ones.
     pub hub_semantic_degraded: bool,
@@ -127,6 +130,7 @@ pub fn cmd_sweep(
     agents: usize,
     max_episodes: usize,
     metric: &str,
+    model: Option<&str>,
     out: Option<PathBuf>,
     dry_run: bool,
 ) -> Result<()> {
@@ -203,6 +207,7 @@ pub fn cmd_sweep(
         agents_per_episode: agents,
         max_episodes_per_cell: max_episodes,
         metric: metric.to_string(),
+        model: model.map(str::to_string),
         hub_semantic_degraded: degraded,
         hub_radius_source: radius_source,
     };
@@ -220,6 +225,7 @@ pub fn cmd_sweep(
     println!("  budget:  ${:.2} per cell  (${:.2} total ceiling)", budget, budget * cells as f64);
     println!("  agents:  {} per episode", agents);
     println!("  metric:  {}", metric);
+    println!("  model:   {}", model.unwrap_or("<cli default>"));
     println!("  output:  {}", out_dir.display());
     println!();
 
@@ -267,6 +273,7 @@ pub fn cmd_sweep(
                 agents,
                 max_episodes,
                 metric,
+                model,
                 &results_path,
                 &out_dir,
             )?;
@@ -303,6 +310,7 @@ fn run_cell(
     agents: usize,
     max_episodes: usize,
     metric: &str,
+    model: Option<&str>,
     results_path: &Path,
     out_dir: &Path,
 ) -> Result<f64> {
@@ -320,7 +328,7 @@ fn run_cell(
         let started = std::time::Instant::now();
 
         let (cost, failures) = run_episode(
-            api, token, hub, &project_id, &slug, arm, seed, episode, agents, out_dir,
+            api, token, hub, &project_id, &slug, arm, seed, episode, agents, model, out_dir,
         )?;
 
         // An episode whose cost we could not observe is charged at the average
@@ -507,6 +515,7 @@ fn run_episode(
     seed: usize,
     episode: usize,
     agents: usize,
+    model: Option<&str>,
     out_dir: &Path,
 ) -> Result<(EpisodeCost, usize)> {
     let protocol = api.get_protocol(project_id)?.unwrap_or_default();
@@ -564,6 +573,12 @@ fn run_episode(
         let log_file = std::fs::File::create(&log_path)?;
 
         let mut cmd = std::process::Command::new("claude");
+        // Pinned before the rest of the args so every cell of the ablation runs
+        // the same model. Left to the CLI default, a mid-sweep change to the
+        // user's configured model would silently split the experiment in two.
+        if let Some(model) = model {
+            cmd.args(["--model", model]);
+        }
         cmd.args([
             "--dangerously-skip-permissions",
             "--output-format",

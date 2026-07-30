@@ -387,3 +387,133 @@ asenix sweep --template spiral-template --arms pheromone,random,independent,surr
 python3 scripts/plot_sweep.py results/<run>
 python3 scripts/summarise_sweep.py results/<run>
 ```
+
+---
+
+# Part 2 — the same ablation with real Sonnet 5 agents
+
+The environment above could not authenticate a `claude -p` subprocess, so Part 1
+ran against a scripted stand-in. That has been fixed. This part is the real
+thing: **193 episodes, $75.36, 0 agent failures, every agent a Sonnet 5
+instance** doing its own reasoning.
+
+The answer is different from the simulation's, and the difference is the most
+useful thing in this document.
+
+## The task had to be replaced first
+
+The spiral task from Part 1 cannot test coordination with a real model. A
+textbook "best practice" guess — relu, wide hidden layer, many epochs, momentum
+— scores **0.9833 against a ceiling of 0.9889 with no search at all**. That is
+knowledge Sonnet already has. Every arm would tie on experiment one and the
+comparison would measure nothing.
+
+This is not a small point. **A task whose answer is already in the model's
+weights tests recall, not research**, and a colony is irrelevant to recall.
+
+`templates/smalldata/` replaces it: 50 training samples, 30% label noise, a
+large clean validation set. Here the standard priors are actively wrong — "train
+longer" and "add capacity" both overfit, and the winners are small,
+early-stopped and regularised. Calibrated before use:
+
+| | value |
+|---|---|
+| default configuration | 0.7267 (with `train_accuracy` 1.00 — a total overfit) |
+| "bigger + longer" prior guess | 0.7283, and going further makes it **worse** (0.58) |
+| median random configuration | 0.7817 |
+| P(random configuration ≥ 0.93) | **1.6%** (500 samples) |
+| true ceiling (700-step hill climb) | **0.9633** |
+
+Episodes were cut to 2 experiments each, deliberately fewer than the problem
+needs, so that progress has to cross session boundaries — and the hub is the
+only thing that can carry it.
+
+## Result: 4 arms × 6 cells × 8 episodes
+
+| arm | best @ common spend | sd | cells reaching 0.93 | spend |
+|---|---|---|---|---|
+| **independent** (no coordination) | **0.9450** | **0.0061** | **6/6** | $8.59 |
+| surrogate | 0.9417 | 0.0091 | 5/6 | $9.64 |
+| random | 0.9367 | 0.0122 | 5/6 | $9.65 |
+| pheromone | 0.9336 | 0.0311 | 4/6 | $9.77 |
+
+No pairwise difference is significant. The decisive number is the bound:
+
+```
+best coordinating arm (surrogate) - independent = +0.0030
+95% CI ~ [-0.0081, +0.0141]
+```
+
+**Any true benefit from coordination on this task is inside ±0.014 accuracy,
+against a 0.23 spread between a naive configuration and the ceiling.** It is
+not that coordination lost; it is that whatever it contributes is too small to
+find with 192 episodes.
+
+A paired within-cell view says the same thing. Gain after the first episode:
+
+| arm | ep 1 | final | gain |
+|---|---|---|---|
+| surrogate | 0.9158 | 0.9480 | +0.0322 |
+| independent | 0.9189 | 0.9450 | **+0.0261** |
+| random | 0.9253 | 0.9425 | +0.0172 |
+| pheromone | 0.9250 | 0.9353 | +0.0103 |
+
+Independent gains +0.026 across episodes with no coordination whatsoever —
+that is pure best-of-N over repeated cold starts. `pheromone` gains the least
+of any arm.
+
+## Why — and it is not what it looks like
+
+The obvious explanation is anchoring: agents read the survey and get stuck.
+**The data refutes that.** Coordination did exactly what it was designed to do:
+
+| arm | distinct configs / 48 | distinct hidden sizes | distinct epoch values |
+|---|---|---|---|
+| independent | **34** | 5 | 7 |
+| pheromone | 45 | 7 | 12 |
+| surrogate | 45 | **12** | **13** |
+
+The coordinating arms explored *substantially wider*. `independent` repeated
+itself 14 times in 48 experiments. The anti-redundancy machinery — novelty
+pheromone, seen-penalty, "do not re-run a configuration that is already there"
+— works.
+
+It just was not what this problem needed. Every Sonnet agent, cold-starting on
+`train.py`, correctly diagnoses the overfitting regime from `train_accuracy:
+1.0` against `val: 0.73` and lands near the peak. **Its "redundant" repeats are
+repeated draws from a near-optimal policy, and the best of eight such draws
+beats eight draws pushed away from it.** Coordination bought breadth in a
+problem where the individual agent's own prior was already the best available
+guide.
+
+Consistent with this: `surrogate`, the arm that explored widest, was the best
+coordinating arm and the only one whose exploration reached the region where
+the true 0.9633 peak actually lives (`hidden=16`, `input_noise=0.4`) — a region
+every arm under-sampled.
+
+## The two runs together
+
+| | scripted agent (Part 1) | Sonnet 5 (Part 2) |
+|---|---|---|
+| coordination vs none | **+0.35 accuracy**, t = 4.3–11.3 | **+0.003**, CI [−0.008, +0.014] |
+| pheromone vs random | no difference | no difference |
+| best arm | surrogate | independent |
+
+The scripted agent was a fixed one-step local search with no memory across
+episodes; for it the hub was transformative. Sonnet needs it for nothing on
+this task. **The hub's value is a function of the gap between what one agent
+can already do and what the task demands.** That is the finding, and it is
+measurable rather than assumed — which is what the harness was built for.
+
+## What is still not established
+
+- **Tasks genuinely beyond one session.** Every arm here landed in 0.93–0.96
+  against a 0.9633 ceiling, so the dynamic range available to separate them was
+  ~0.02 against a seed sd of 0.006–0.031. A problem an agent cannot substantially
+  solve in one session is the regime where a colony should pay off, and it is
+  untested. I deliberately did not go looking for one after seeing this result:
+  changing the task until coordination wins is choosing the answer.
+- **Many agents at once.** Every cell ran one agent per episode. Stigmergy is a
+  many-agent idea and this measures the degenerate case.
+- **Longer horizons.** 8 episodes, 16 experiments per cell.
+- **One model, one task family.**

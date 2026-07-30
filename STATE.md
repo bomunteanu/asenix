@@ -237,6 +237,60 @@ cargo test --test integration → 148 passed
 
 ---
 
+## 2026-07-30 (later still) — the ablation with real Sonnet 5 agents
+
+`claude -p` can now authenticate on this machine, so the sweep was re-run for
+real: **193 episodes, $75.36, 0 agent failures**, every agent a Sonnet 5
+instance. Full write-up in `SWEEP-RESULTS.md` Part 2.
+
+**The spiral task had to be replaced.** A textbook prior guess scores 0.9833
+against its 0.9889 ceiling with no search at all — that answer is already in
+the model's weights, so every arm ties on experiment one. A task solvable from
+priors tests recall, not research, and a colony is irrelevant to recall.
+`templates/smalldata/` replaces it: 50 samples, 30% label noise, where "train
+longer" and "add capacity" both overfit. Calibrated before use — prior guess
+0.7283, median random config 0.7817, P(random ≥ 0.93) = 1.6%, true ceiling
+0.9633. Episodes cut to 2 experiments, fewer than the problem needs, so
+progress must cross session boundaries.
+
+**Result — 4 arms x 6 cells x 8 episodes:**
+
+| arm | best @ common spend | sd | reached 0.93 | spend |
+|---|---|---|---|---|
+| independent (none) | 0.9450 | 0.0061 | 6/6 | $8.59 |
+| surrogate | 0.9417 | 0.0091 | 5/6 | $9.64 |
+| random | 0.9367 | 0.0122 | 5/6 | $9.65 |
+| pheromone | 0.9336 | 0.0311 | 4/6 | $9.77 |
+
+Nothing is significant. The number that matters is the bound: best coordinating
+arm minus independent = **+0.0030, 95% CI [-0.0081, +0.0141]** — against a 0.23
+spread between a naive config and the ceiling. Coordination did not lose; its
+contribution is too small to detect in 192 episodes.
+
+**Why it is not anchoring.** Coordination did its job — the coordinating arms
+explored *wider* (45 distinct configs vs independent's 34; surrogate covered 12
+distinct hidden sizes to independent's 5). But breadth was the wrong purchase.
+Every Sonnet agent cold-starting on `train.py` diagnoses the overfitting regime
+from `train_accuracy: 1.0` vs `val: 0.73` and lands near the peak, so its
+"redundant" repeats are repeated draws from a near-optimal policy — and best of
+eight of those beats eight draws pushed away from it.
+
+**Against the scripted run:** coordination was worth +0.35 accuracy to a fixed
+memoryless local search (t = 4.3–11.3) and +0.003 to Sonnet. The hub's value is
+a function of the gap between what one agent already does and what the task
+demands. That is now measurable rather than assumed.
+
+**Untested, and deliberately so:** tasks genuinely beyond one session, and many
+concurrent agents. Every cell ran one agent per episode, which is the degenerate
+case for a stigmergic idea. Hunting for a task where coordination wins, after
+seeing this result, would be choosing the answer.
+
+Added: `templates/smalldata/`, `asenix sweep --model` (pins the model across
+every cell and records it in the manifest — leaving it to the CLI default lets
+a mid-sweep model change silently split the experiment).
+
+---
+
 ## What was built (Plans 00–07)
 
 ### Foundation fixes (Plans 00–03)
