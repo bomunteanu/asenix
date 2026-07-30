@@ -7,6 +7,14 @@ pub enum MoteError {
     
     #[error("Validation error: {0}")]
     Validation(String),
+
+    /// The JSON-RPC method name is not one this hub dispatches.
+    ///
+    /// Distinct from `Validation` so it can carry the JSON-RPC-reserved -32601
+    /// instead of -32602 (invalid params). A client seeing "invalid params" for a
+    /// misspelled method goes looking at its arguments instead of its method name.
+    #[error("Method not found: {0}")]
+    MethodNotFound(String),
     
     #[error("Authentication failed: {0}")]
     Authentication(String),
@@ -43,6 +51,7 @@ impl MoteError {
     pub fn json_rpc_code(&self) -> i32 {
         match self {
             MoteError::Validation(_) => -32602,
+            MoteError::MethodNotFound(_) => -32601,
             MoteError::Authentication(_) => -32001,
             MoteError::RateLimit => -32002,
             MoteError::NotFound(_) => -32003,

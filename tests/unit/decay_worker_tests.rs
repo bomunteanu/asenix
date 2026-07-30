@@ -4,60 +4,15 @@
 //! and proper handling of edge cases.
 
 use asenix::workers::decay::DecayStats;
-use asenix::config::{Config, PheromoneConfig, HubConfig, TrustConfig, WorkersConfig, AcceptanceConfig, McpConfig};
+use asenix::config::Config;
 use std::time::Duration;
 
 fn create_test_config() -> Config {
-    Config {
-        hub: HubConfig {
-            name: "test-hub".to_string(),
-            domain: "test-domain".to_string(),
-            listen_address: "127.0.0.1:8080".to_string(),
-            embedding_endpoint: "http://localhost:8000".to_string(),
-            embedding_model: "test-model".to_string(),
-            embedding_dimension: 394,
-            structured_vector_reserved_dims: 10,
-            dims_per_numeric_key: 2,
-            dims_per_categorical_key: 3,
-            neighbourhood_radius: 0.5,
-            summary_llm_endpoint: None,
-            summary_llm_model: None,
-            artifact_storage_path: "./test_artifacts".to_string(),
-            max_artifact_blob_bytes: 1048576,  // 1MB for tests
-            max_artifact_storage_per_agent_bytes: 10485760,  // 10MB for tests
-        },
-        pheromone: PheromoneConfig {
-            decay_half_life_atoms: 24,
-            attraction_cap: 100.0,
-            novelty_radius: 0.3,
-            disagreement_threshold: 0.5,
-            exploration_samples: 10,
-            exploration_density_radius: 0.5,
-        },
-        trust: TrustConfig {
-            reliability_threshold: 0.8,
-            independence_ancestry_depth: 5,
-            probation_atom_count: 10,
-            max_atoms_per_hour: 100,
-        },
-        workers: WorkersConfig {
-            embedding_pool_size: 32,
-            decay_interval_minutes: 60,
-            claim_ttl_hours: 24,
-            staleness_check_interval_minutes: 60,
-            bounty_needed_novelty_threshold: 0.7,
-            bounty_sparse_region_max_atoms: 3,
-            lifecycle_check_interval_minutes: 60,
-            metrics_collection_interval_seconds: 30,
-            frontier_diversity_k: 8,
-        },
-        acceptance: AcceptanceConfig {
-            required_provenance_fields: vec!["agent".to_string(), "timestamp".to_string()],
-        },
-        mcp: McpConfig {
-            allowed_origins: vec!["http://localhost:8080".to_string()],
-        },
-    }
+    let mut c = crate::test_config();
+    c.hub.domain = "test-domain".to_string();
+    c.pheromone.attraction_cap = 100.0;
+    c.trust.reliability_threshold = 0.8;
+    c
 }
 
 #[tokio::test]
@@ -137,11 +92,18 @@ async fn test_decay_worker_configuration_validation() {
     invalid_config.pheromone.attraction_cap = 0.0;
     assert!(invalid_config.validate().is_err(), "Zero attraction cap should fail validation");
     
-    // Test invalid novelty radius
+    // Test invalid neighbourhood radius bounds (cosine distance maxes out at 2.0)
     let mut invalid_config = config.clone();
-    invalid_config.pheromone.novelty_radius = 1.5;
-    assert!(invalid_config.validate().is_err(), "Novelty radius > 1.0 should fail validation");
-    
+    invalid_config.radius.max = 2.5;
+    assert!(invalid_config.validate().is_err(), "radius.max > 2.0 should fail validation");
+
+    // Test min/max inversion
+    let mut invalid_config = config.clone();
+    invalid_config.radius.min = 0.9;
+    invalid_config.radius.max = 0.2;
+    assert!(invalid_config.validate().is_err(), "radius.min > radius.max should fail validation");
+
+
     // Test invalid disagreement threshold
     let mut invalid_config = config.clone();
     invalid_config.pheromone.disagreement_threshold = -0.1;

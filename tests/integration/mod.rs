@@ -11,6 +11,11 @@ mod full_workflow_tests;
 mod artifact_unification_tests;
 mod artifact_processing_tests;
 mod project_tests;
+mod rpc_envelope_tests;
+mod auth_tests;
+mod agent_registration_tests;
+mod mcp_lifecycle_tests;
+mod exploration_integration_tests;
 
 use axum::Router;
 use axum::http::{Request, Method};
@@ -18,7 +23,6 @@ use axum::body::Body;
 use tower::ServiceExt;
 use std::env;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio::sync::broadcast;
 use serde_json::json;
 use asenix::config::Config;
@@ -33,10 +37,21 @@ pub fn test_database_url() -> String {
         .unwrap_or_else(|_| "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string())
 }
 
+/// The canonical test config.
+///
+/// Loads `tests/test_config.toml` rather than restating every field inline. Five
+/// separate inline copies of this struct used to exist across the test suites, and
+/// each one broke independently every time `config::Config` gained a field.
+/// Mutate the returned value if a test needs a different setting.
+pub fn test_config() -> Config {
+    Config::load_from_file(&std::path::PathBuf::from("tests/test_config.toml"))
+        .expect("tests/test_config.toml must parse; keep it in sync with config::Config")
+}
+
 /// Test helper that sets up a clean database and returns a router ready for testing
 pub async fn setup_test_app() -> Router {
     let database_url = test_database_url();
-    
+
     let pool = sqlx::PgPool::connect(&database_url)
         .await
         .expect("Failed to connect to database");
@@ -45,56 +60,8 @@ pub async fn setup_test_app() -> Router {
     if let Err(e) = truncate_all_tables(&pool).await {
         eprintln!("Warning: Failed to cleanup database: {}", e);
     }
-    
-    let config = Config {
-        hub: asenix::config::HubConfig {
-            name: "test-hub".to_string(),
-            domain: "test.asenix".to_string(),
-            listen_address: "127.0.0.1:8080".to_string(),
-            embedding_endpoint: "http://localhost:11434".to_string(),
-            embedding_model: "nomic-embed-text".to_string(),
-            embedding_dimension: 768,
-            structured_vector_reserved_dims: 10,
-            dims_per_numeric_key: 2,
-            dims_per_categorical_key: 1,
-            neighbourhood_radius: 0.1,
-            summary_llm_endpoint: Some("http://localhost:11434".to_string()),
-            summary_llm_model: Some("llama2".to_string()),
-            artifact_storage_path: "./test_artifacts".to_string(),
-            max_artifact_blob_bytes: 1048576,  // 1MB for tests
-            max_artifact_storage_per_agent_bytes: 10485760,  // 10MB for tests
-        },
-        pheromone: asenix::config::PheromoneConfig {
-            decay_half_life_hours: 24,
-            attraction_cap: 10.0,
-            novelty_radius: 0.5,
-            disagreement_threshold: 0.8,
-            exploration_samples: 10,
-            exploration_density_radius: 0.5,
-        },
-        trust: asenix::config::TrustConfig {
-            reliability_threshold: 0.7,
-            independence_ancestry_depth: 5,
-            probation_atom_count: 10,
-            max_atoms_per_hour: 100,
-        },
-        workers: asenix::config::WorkersConfig {
-            embedding_pool_size: 4,
-            decay_interval_minutes: 60,
-            claim_ttl_hours: 24,
-            staleness_check_interval_minutes: 30,
-            bounty_needed_novelty_threshold: 0.7,
-            bounty_sparse_region_max_atoms: 3,
-            lifecycle_check_interval_minutes: 60,
-            metrics_collection_interval_seconds: 30,
-        },
-        acceptance: asenix::config::AcceptanceConfig {
-            required_provenance_fields: vec!["agent_id".to_string(), "timestamp".to_string()],
-        },
-        mcp: asenix::config::McpConfig {
-            allowed_origins: vec!["http://localhost:3000".to_string(), "https://localhost:3000".to_string()],
-        },
-    };
+
+    let config = test_config();
 
     // Create database pool
     let pool = create_pool(&config, &database_url).await.expect("Failed to create test database pool");

@@ -1,14 +1,19 @@
+# Test database. These credentials must match the default DATABASE_URL the test
+# suites fall back to (see tests/integration/mod.rs), or a fresh checkout starts a
+# database that no test can reach:
+#
+#   postgres://asenix:asenix_password@localhost:5432/asenix_test
 services:
   postgres:
     image: pgvector/pgvector:pg17
     environment:
-      POSTGRES_DB: mote_test
-      POSTGRES_USER: mote
-      POSTGRES_PASSWORD: mote_password
+      POSTGRES_DB: asenix_test
+      POSTGRES_USER: asenix
+      POSTGRES_PASSWORD: asenix_password
     ports:
       - "5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U mote -d mote_test"]
+      test: ["CMD-SHELL", "pg_isready -U asenix -d asenix_test"]
       interval: 5s
       timeout: 5s
       retries: 5

@@ -66,7 +66,16 @@ Discovered and fixed during live MNIST experiment runs (mnist-hyperparameter-sea
 
 **Fix:** `neighbourhood_radius`, `novelty_radius`, and `exploration_density_radius` all raised to **0.75** in both `config.toml` and `config.example.toml`. At 0.75, the MNIST corpus shows ~13 neighbour pairs per 16 atoms (avg 1–3 neighbours per atom). Existing atoms reset to `embedding_status = 'pending'` to force reprocessing.
 
-**Lesson:** This radius must be recalibrated per domain. For a new experiment domain, publish ~20 representative atoms, then check `SELECT min(a1.embedding <=> a2.embedding) FROM atoms a1 JOIN atoms a2 ON a1.atom_id < a2.atom_id` and set the radius ~15% above the minimum.
+**Lesson:** an absolute cosine distance is the wrong thing to configure. It depends on the embedding dimension, the configured encoder, the semantic/structured split, and corpus density, so it went stale on every new domain and had to be re-derived by hand each time.
+
+**Resolved — radius is now measured, not configured.** The three constants (`hub.neighbourhood_radius`, `pheromone.novelty_radius`, `pheromone.exploration_density_radius`) are gone. `src/embedding/calibration.rs` derives the radius from the corpus: sample atoms, measure each one's `target_neighbours`-th nearest-neighbour distance, take the median (the k-dist heuristic behind DBSCAN's `eps`). The config knob is now a neighbour *count*:
+
+```toml
+[radius]
+target_neighbours = 5
+```
+
+`src/workers/calibration.rs` refreshes it at startup and every `recalibrate_interval_minutes`; per project, clamped to `[min, max]`, falling back to `bootstrap` below `min_atoms`. Because it is measured, it re-derives itself when the encoder, dimension, or density changes — including the failure above, where the calibrated value could never have landed below the corpus's own minimum pairwise distance. Verify with `GET /health` (`neighbourhood_radius_source` should read `measured`, not `bootstrap`) or `mote_neighbourhood_radius` in `/metrics`. Set `auto = false` and `fixed = <distance>` to pin it manually.
 
 ### Activity-based decay
 
@@ -185,18 +194,31 @@ The embedding provider falls back to a deterministic hash-based vector when `EMB
 cargo build --release
 ```
 
-### 4. Calibrate `neighbourhood_radius`
+### 4. Check the neighbourhood radius calibrated itself
 
-The radius is now set to 0.75 (calibrated on MNIST data). Before running on a new domain, verify calibration:
+Nothing to set — the hub measures the radius from the corpus. This step is only a
+verification. Once ~25 atoms have embeddings, confirm calibration took:
 
-```sql
-SELECT min(a1.embedding <=> a2.embedding) as min_dist, avg(a1.embedding <=> a2.embedding) as avg_dist
-FROM atoms a1 JOIN atoms a2 ON a1.atom_id < a2.atom_id
-WHERE a1.project_id = '<your-project-id>' AND a2.project_id = '<your-project-id>'
-  AND a1.embedding IS NOT NULL AND a2.embedding IS NOT NULL;
+```bash
+curl -s localhost:3000/health | jq '{neighbourhood_radius, neighbourhood_radius_source}'
 ```
 
-The radius should be ~15% above `min_dist`. If your domain's atoms are much more or less diverse than MNIST, adjust `neighbourhood_radius`, `novelty_radius`, and `exploration_density_radius` together in `config.toml`.
+`neighbourhood_radius_source` should read `measured`. Other values mean:
+
+| Value | Meaning |
+|---|---|
+| `bootstrap` | Fewer than `radius.min_atoms` (25) embedded atoms in scope — publish more, or lower `min_atoms` |
+| `clamped` | The measurement hit `radius.min` or `radius.max`; usually a corpus of near-duplicates (floor) or a degenerate one (ceiling) |
+| `fixed` | `radius.auto = false`; the radius is pinned to `radius.fixed` |
+
+Per-project values are in `/metrics` as `mote_neighbourhood_radius{scope="..."}`.
+To widen or tighten neighbourhoods, change the neighbour count rather than a
+distance:
+
+```toml
+[radius]
+target_neighbours = 5   # raise for broader neighbourhoods, lower for tighter
+```
 
 ### 5. Seed the domain
 
@@ -237,5 +259,5 @@ The core NeurIPS claim: these metrics show qualitative emergence — global coor
 - **Frontier diversity** ~~uses domain as a proxy for embedding cluster~~ **resolved (2026-03-24)**. Pipeline is now: 640-dim embeddings → Gaussian random projection (15-dim, fixed seed) → k-means++ (k=8 default, configurable via `frontier_diversity_k`) → Shannon entropy. `FrontierDiversityData` is stored as JSONB in `metrics_snapshots`. Migration 014 upgrades the column from FLOAT. Open questions: (a) k=8 was chosen for `llm_efficiency`; recalibrate for significantly different domains; (b) the random projection is a linear surrogate for UMAP's nonlinear projection — if atoms lie on a highly curved manifold the projection may miss structure, but this is acceptable for the hyperparameter search domains targeted by the paper.
 - **Spatial autocorrelation** (Moran's I) is O(n²) in atom count. At >5k atoms, sample 1k random atoms for the computation.
 - **The `ConditionRegistry` sharing issue** (above) means the structured component of hybrid embeddings only encodes condition keys that were compiled into the binary, not dynamically registered ones. For `llm_efficiency` with known keys (learning_rate, batch_size, etc.) this is fine.
-- **Neighbourhood radius is domain-sensitive.** The 0.75 radius was calibrated on MNIST hyperparameter data. Domains with more diverse conditions will have smaller minimum pairwise distances and may need a lower radius; very homogeneous domains may need higher. Monitor pheromone values after first 20 atoms.
+- **Neighbourhood radius** ~~is domain-sensitive and must be hand-calibrated per domain~~ **resolved**. Measured from the corpus via the k-dist heuristic (`src/embedding/calibration.rs`), refreshed on a timer, calibrated per project. The config knob is `radius.target_neighbours` (a count), not a cosine distance. Remaining caveat: below `radius.min_atoms` (25) embedded atoms there is no distribution to sample and the `bootstrap` value is used, so a brand-new project's first ~25 atoms still run on a default radius — check `neighbourhood_radius_source` on `/health` if early pheromone values look wrong.
 - **MCP sessions are in-memory.** A server restart clears all sessions. Running sessions must reconnect. For a 10-hour sweep, ensure the hub container does not restart mid-run.

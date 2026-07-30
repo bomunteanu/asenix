@@ -1,498 +1,478 @@
-//! Unit tests for acceptance pipeline logic
+//! Working unit tests for acceptance rules
 //! 
-//! Tests the AcceptancePipeline and related rules without database dependencies.
-//! Uses mockable inputs to simulate agent state, core atoms, and provenance requirements.
+//! Tests the AcceptancePipeline logic with the actual code structure
 
 use serde_json::json;
-use std::collections::HashMap;
+use asenix::domain::atom::{AtomInput, AtomType};
 
-use asenix::acceptance::{AcceptancePipeline, AcceptanceDecision, AcceptanceRule};
-use asenix::domain::atom::{AtomInput, AtomType, Provenance};
-use asenix::domain::agent::Agent;
-
-// Mock agent state for testing
-#[derive(Clone)]
-struct MockAgent {
-    pub agent_id: String,
-    pub confirmed: bool,
-    pub reliability: f64,
-    pub atom_count: usize,
-}
-
-// Mock core atom for neighborhood testing
-#[derive(Clone)]
-struct MockCoreAtom {
-    pub atom_id: String,
-    pub conditions: serde_json::Value,
-    pub contradiction_count: i32,
-}
-
-// Mock acceptance context
-struct MockAcceptanceContext {
-    pub agent: MockAgent,
-    pub core_atoms: Vec<MockCoreAtom>,
-    pub required_provenance_fields: Vec<String>,
-    pub existing_hashes: std::collections::HashSet<String>,
-}
-
-impl MockAcceptanceContext {
-    fn new() -> Self {
-        Self {
-            agent: MockAgent {
-                agent_id: "test_agent".to_string(),
-                confirmed: true,
-                reliability: 0.8,
-                atom_count: 10,
-            },
-            core_atoms: Vec::new(),
-            required_provenance_fields: vec![
-                "methodology".to_string(),
-                "data_source".to_string(),
-                "confidence".to_string(),
-            ],
-            existing_hashes: std::collections::HashSet::new(),
-        }
-    }
+#[tokio::test]
+async fn test_acceptance_pipeline_statement_length_validation() {
+    let pipeline = asenix::acceptance::AcceptancePipeline::new();
     
-    fn with_agent_confirmed(mut self, confirmed: bool) -> Self {
-        self.agent.confirmed = confirmed;
-        self
-    }
-    
-    fn with_agent_reliability(mut self, reliability: f64) -> Self {
-        self.agent.reliability = reliability;
-        self
-    }
-    
-    fn with_agent_probationary(mut self) -> Self {
-        self.agent.atom_count = 3; // Below probation threshold
-        self
-    }
-    
-    fn with_core_atom(mut self, atom: MockCoreAtom) -> Self {
-        self.core_atoms.push(atom);
-        self
-    }
-    
-    fn with_existing_hash(mut self, hash: &str) -> Self {
-        self.existing_hashes.insert(hash.to_string());
-        self
-    }
-}
-
-fn create_test_atom_input() -> AtomInput {
-    AtomInput {
+    // Test statement too short (but provide metrics to avoid atom type rule triggering first)
+    let short_atom = AtomInput {
         atom_type: AtomType::Finding,
-        domain: "physics".to_string(),
+        domain: "test".to_string(),
         project_id: None,
-        statement: "Test measurement result".to_string(),
-        conditions: json!({
-            "temperature": 25.0,
-            "uncertainty": 0.1
-        }),
-        metrics: None,
-        provenance: json!({
-            "parent_ids": ["parent_1".to_string()],
-            "code_hash": "abc123",
-            "environment": "lab",
-            "dataset_fingerprint": "data123",
-            "experiment_ref": "exp123",
-            "method_description": "controlled_experiment"
-        }),
+        statement: "short".to_string(), // Less than 10 characters
+        conditions: json!({}),
+        metrics: Some(json!({"accuracy": 0.95})), // Add metrics to avoid atom type rule
+        provenance: json!({}),
         signature: vec![1, 2, 3],
         artifact_tree_hash: None,
-    }
-}
-
-fn create_test_pipeline() -> AcceptancePipeline {
-    AcceptancePipeline::new()
-}
-
-#[tokio::test]
-async fn test_agent_not_confirmed_rejection() {
-    let pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
-    let context = MockAcceptanceContext::new()
-        .with_agent_confirmed(false);
-    
-    // Mock the pipeline to check agent confirmation
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    // Should reject unconfirmed agents
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(reason.contains("not confirmed") || reason.contains("unconfirmed"));
-        }
-        _ => panic!("Expected rejection for unconfirmed agent"),
-    }
-}
-
-#[tokio::test]
-async fn test_missing_required_provenance_field_rejection() {
-    let pipeline = create_test_pipeline();
-    let mut atom = create_test_atom_input();
-    
-    // Remove required provenance field
-    atom.provenance.methodology = "".to_string(); // Empty methodology
-    
-    let context = MockAcceptanceContext::new();
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(reason.contains("methodology") || reason.contains("required"));
-        }
-        _ => panic!("Expected rejection for missing required provenance field"),
-    }
-}
-
-#[tokio::test]
-async fn test_duplicate_hash_rejection() {
-    let pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
-    
-    // Simulate existing hash
-    let existing_hash = "existing_hash_123";
-    let context = MockAcceptanceContext::new()
-        .with_existing_hash(existing_hash);
-    
-    // Mock hash computation to return existing hash
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(reason.contains("duplicate") || reason.contains("exists"));
-        }
-        _ => panic!("Expected rejection for duplicate hash"),
-    }
-}
-
-#[tokio::test]
-async fn test_agent_below_reliability_with_contradiction_queue() {
-    let pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
-    
-    // Create contradictory core atom
-    let contradictory_core = MockCoreAtom {
-        atom_id: "core_1".to_string(),
-        conditions: json!({
-            "temperature": 30.0, // Contradicts our atom's 25.0
-            "uncertainty": 0.1
-        }),
-        contradiction_count: 0,
+            artifact_inline: None,
     };
     
-    let context = MockAcceptanceContext::new()
-        .with_agent_reliability(0.5) // Below reliability threshold
-        .with_core_atom(contradictory_core);
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Queue(reason) => {
-            assert!(reason.contains("contradiction") || reason.contains("reliability"));
-        }
-        _ => panic!("Expected queue decision for low reliability agent with contradiction"),
+    match pipeline.evaluate_atom(&short_atom) {
+        asenix::acceptance::AcceptanceDecision::Reject(reason) => {
+            assert!(reason.contains("too short"));
+        },
+        _ => panic!("Expected rejection for short statement"),
     }
-}
-
-#[tokio::test]
-async fn test_probationary_agent_accepted_with_flag() {
-    let pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
     
-    let context = MockAcceptanceContext::new()
-        .with_agent_probationary();
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Accept => {
-            // Probationary agents should be accepted but flagged
-            // This would be verified through additional metadata in real implementation
-        }
-        _ => panic!("Expected acceptance for probationary agent"),
-    }
-}
-
-#[tokio::test]
-async fn test_exact_match_accept_path() {
-    let pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
-    
-    // Create matching core atom (same conditions)
-    let matching_core = MockCoreAtom {
-        atom_id: "core_1".to_string(),
-        conditions: json!({
-            "temperature": 25.0, // Same as our atom
-            "uncertainty": 0.1
-        }),
-        contradiction_count: 0,
+    // Test statement too long (but provide metrics to avoid atom type rule triggering first)
+    let long_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "a".repeat(10001), // More than 10000 characters
+        conditions: json!({}),
+        metrics: Some(json!({"accuracy": 0.95})), // Add metrics to avoid atom type rule
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
     };
     
-    let context = MockAcceptanceContext::new()
-        .with_core_atom(matching_core);
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Accept => {
-            // Should accept exact matches
-        }
-        _ => panic!("Expected acceptance for exact match"),
+    match pipeline.evaluate_atom(&long_atom) {
+        asenix::acceptance::AcceptanceDecision::Reject(reason) => {
+            assert!(reason.contains("too long"));
+        },
+        _ => panic!("Expected rejection for long statement"),
     }
-}
-
-#[tokio::test]
-async fn test_statement_length_validation() {
-    let pipeline = create_test_pipeline();
-    let mut atom = create_test_atom_input();
     
-    // Test with very long statement
-    atom.statement = "A".repeat(10000);
-    
-    let context = MockAcceptanceContext::new();
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(reason.contains("length") || reason.contains("too long"));
-        }
-        AcceptanceDecision::Accept => {
-            // If accepted, length validation may not be implemented yet
-        }
-        AcceptanceDecision::Queue(_) => {
-            // Could also be queued for review
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_domain_validation() {
-    let pipeline = create_test_pipeline();
-    let mut atom = create_test_atom_input();
-    
-    // Test with invalid domain
-    atom.domain = "invalid_domain_with_spaces".to_string();
-    
-    let context = MockAcceptanceContext::new();
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(reason.contains("domain") || reason.contains("invalid"));
-        }
-        AcceptanceDecision::Accept => {
-            // If accepted, domain validation may not be implemented yet
-        }
-        AcceptanceDecision::Queue(_) => {
-            // Could also be queued for review
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_atom_type_limits() {
-    let pipeline = create_test_pipeline();
-    let mut atom = create_test_atom_input();
-    
-    // Test with restricted atom type (e.g., bounty)
-    atom.atom_type = AtomType::Bounty;
-    
-    let context = MockAcceptanceContext::new();
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(reason.contains("bounty") || reason.contains("restricted"));
-        }
-        AcceptanceDecision::Accept => {
-            // If accepted, bounty type may be allowed
-        }
-        AcceptanceDecision::Queue(_) => {
-            // Could also be queued for review
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_multiple_rule_priority() {
-    let pipeline = create_test_pipeline();
-    let mut atom = create_test_atom_input();
-    
-    // Create atom with multiple issues
-    atom.statement = "A".repeat(10000); // Too long
-    atom.domain = "invalid domain".to_string(); // Invalid domain
-    atom.provenance.methodology = "".to_string(); // Missing methodology
-    
-    let context = MockAcceptanceContext::new()
-        .with_agent_confirmed(false); // Also unconfirmed
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    // Should reject based on highest priority rule (agent confirmation)
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            // Priority should be given to agent confirmation over other issues
-            assert!(reason.contains("not confirmed") || reason.contains("unconfirmed"));
-        }
-        _ => panic!("Expected rejection"),
-    }
-}
-
-#[tokio::test]
-async fn test_contradiction_detection() {
-    let pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
-    
-    // Create core atoms with varying degrees of contradiction
-    let slightly_contradictory = MockCoreAtom {
-        atom_id: "core_1".to_string(),
-        conditions: json!({
-            "temperature": 25.1, // Slightly different
-            "uncertainty": 0.1
-        }),
-        contradiction_count: 0,
+    // Test valid length (but provide metrics to avoid atom type rule triggering first)
+    let valid_length_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "This is a very long statement that exceeds the maximum allowed length for research findings and should therefore be rejected by the acceptance pipeline validation rules".to_string(),
+        conditions: json!({}),
+        metrics: Some(json!({"accuracy": 0.95})), // Add metrics to avoid atom type rule
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
     };
     
-    let highly_contradictory = MockCoreAtom {
-        atom_id: "core_2".to_string(),
-        conditions: json!({
-            "temperature": 50.0, // Very different
-            "uncertainty": 0.1
-        }),
-        contradiction_count: 0,
-    };
-    
-    let context = MockAcceptanceContext::new()
-        .with_core_atom(slightly_contradictory)
-        .with_core_atom(highly_contradictory);
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    // Should detect contradictions and potentially queue for review
-    match decision {
-        AcceptanceDecision::Queue(reason) => {
-            assert!(reason.contains("contradiction") || reason.contains("conflict"));
-        }
-        AcceptanceDecision::Accept => {
-            // Minor contradictions might be accepted
-        }
-        AcceptanceDecision::Reject(_) => {
-            // Major contradictions might be rejected
-        }
+    match pipeline.evaluate_atom(&valid_length_atom) {
+        asenix::acceptance::AcceptanceDecision::Accept => {},
+        _ => panic!("Expected acceptance for valid statement"),
     }
 }
 
 #[tokio::test]
-async fn test_edge_case_empty_atom() {
-    let pipeline = create_test_pipeline();
-    let atom = AtomInput {
+async fn test_acceptance_pipeline_required_fields_validation() {
+    let pipeline = asenix::acceptance::AcceptancePipeline::new();
+    
+    // Test missing domain
+    let no_domain_atom = AtomInput {
         atom_type: AtomType::Finding,
         domain: "".to_string(),
+        project_id: None,
+        statement: "Valid statement length".to_string(),
+        conditions: json!({}),
+        metrics: None,
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&no_domain_atom) {
+        asenix::acceptance::AcceptanceDecision::Reject(reason) => {
+            assert!(reason.contains("Domain is required"));
+        },
+        _ => panic!("Expected rejection for missing domain"),
+    }
+    
+    // Test missing statement
+    let no_statement_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test".to_string(),
         project_id: None,
         statement: "".to_string(),
         conditions: json!({}),
         metrics: None,
-        provenance: Provenance {
-            methodology: "".to_string(),
-            data_source: "".to_string(),
-            confidence: 0.0,
-            parent_ids: vec![],
-            metadata: json!({}),
-        },
+        provenance: json!({}),
         signature: vec![],
+        artifact_tree_hash: None,
+            artifact_inline: None,
     };
     
-    let context = MockAcceptanceContext::new();
+    match pipeline.evaluate_atom(&no_statement_atom) {
+        asenix::acceptance::AcceptanceDecision::Reject(reason) => {
+            println!("Actual rejection reason: '{}'", reason);
+            assert!(reason.contains("Statement too short") || reason.contains("Statement is required"));
+        },
+        _ => panic!("Expected rejection for missing statement"),
+    }
     
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
+    // Test missing signature
+    let no_signature_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "Valid statement length".to_string(),
+        conditions: json!({}),
+        metrics: None,
+        provenance: json!({}),
+        signature: vec![],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
     
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            // Empty atom should be rejected
-            assert!(reason.contains("empty") || reason.contains("required") || reason.contains("missing"));
-        }
-        _ => panic!("Expected rejection for empty atom"),
+    match pipeline.evaluate_atom(&no_signature_atom) {
+        asenix::acceptance::AcceptanceDecision::Reject(reason) => {
+            assert!(reason.contains("Signature is required"));
+        },
+        _ => panic!("Expected rejection for missing signature"),
     }
 }
 
 #[tokio::test]
-async fn test_high_reliability_agent_contradiction_handling() {
-    let pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
+async fn test_acceptance_pipeline_domain_validation() {
+    let pipeline = asenix::acceptance::AcceptancePipeline::new();
     
-    // Create contradictory core atom
-    let contradictory_core = MockCoreAtom {
-        atom_id: "core_1".to_string(),
+    // Test invalid domain characters
+    let invalid_domain_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test@domain".to_string(), // Invalid character @
+        project_id: None,
+        statement: "Valid statement length".to_string(),
+        conditions: json!({}),
+        metrics: None,
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&invalid_domain_atom) {
+        asenix::acceptance::AcceptanceDecision::Reject(reason) => {
+            assert!(reason.contains("invalid characters"));
+        },
+        _ => panic!("Expected rejection for invalid domain characters"),
+    }
+    
+    // Test domain too long
+    let long_domain_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "a".repeat(101), // More than 100 characters
+        project_id: None,
+        statement: "Valid statement length".to_string(),
+        conditions: json!({}),
+        metrics: None,
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&long_domain_atom) {
+        asenix::acceptance::AcceptanceDecision::Reject(reason) => {
+            assert!(reason.contains("too long"));
+        },
+        _ => panic!("Expected rejection for long domain"),
+    }
+    
+    // Test valid domain (but provide metrics to avoid atom type rule triggering first)
+    let valid_domain_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test-domain_123".to_string(),
+        project_id: None,
+        statement: "Valid statement length".to_string(),
+        conditions: json!({}),
+        metrics: Some(json!({"accuracy": 0.95})), // Add metrics to avoid atom type rule
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&valid_domain_atom) {
+        asenix::acceptance::AcceptanceDecision::Accept => {},
+        _ => panic!("Expected acceptance for valid domain"),
+    }
+}
+
+#[tokio::test]
+async fn test_acceptance_pipeline_atom_type_limits() {
+    let pipeline = asenix::acceptance::AcceptancePipeline::new();
+    
+    // Test hypothesis without conditions (should be queued)
+    let hypothesis_no_conditions = AtomInput {
+        atom_type: AtomType::Hypothesis,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "Test hypothesis without conditions".to_string(),
+        conditions: json!({}), // Empty conditions
+        metrics: None,
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&hypothesis_no_conditions) {
+        asenix::acceptance::AcceptanceDecision::Queue(reason) => {
+            assert!(reason.contains("without conditions"));
+        },
+        _ => panic!("Expected queue for hypothesis without conditions"),
+    }
+    
+    // Test finding without metrics (should be queued)
+    let finding_no_metrics = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "Test finding without metrics".to_string(),
+        conditions: json!({"temperature": 25.0}),
+        metrics: None, // No metrics
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&finding_no_metrics) {
+        asenix::acceptance::AcceptanceDecision::Queue(reason) => {
+            assert!(reason.contains("without metrics"));
+        },
+        _ => panic!("Expected queue for finding without metrics"),
+    }
+    
+    // Test valid hypothesis with conditions
+    let valid_hypothesis = AtomInput {
+        atom_type: AtomType::Hypothesis,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "Test hypothesis with conditions".to_string(),
+        conditions: json!({"temperature": 25.0, "pressure": 101.3}),
+        metrics: None,
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&valid_hypothesis) {
+        asenix::acceptance::AcceptanceDecision::Accept => {},
+        _ => panic!("Expected acceptance for valid hypothesis"),
+    }
+    
+    // Test valid finding with metrics
+    let valid_finding = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "Test finding with metrics".to_string(),
+        conditions: json!({"temperature": 25.0}),
+        metrics: Some(json!({"accuracy": 0.95})),
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+            artifact_inline: None,
+    };
+    
+    match pipeline.evaluate_atom(&valid_finding) {
+        asenix::acceptance::AcceptanceDecision::Accept => {},
+        _ => panic!("Expected acceptance for valid finding"),
+    }
+}
+
+#[tokio::test]
+async fn test_acceptance_pipeline_complete_flow() {
+    let pipeline = asenix::acceptance::AcceptancePipeline::new();
+    
+    // Test a completely valid atom that should pass all checks
+    let valid_atom = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "research-domain".to_string(),
+        project_id: None,
+        statement: "We observed a significant correlation between temperature and reaction rate".to_string(),
         conditions: json!({
-            "temperature": 30.0, // Contradicts our atom's 25.0
-            "uncertainty": 0.1
+            "temperature": 25.0,
+            "pressure": 101.3,
+            "catalyst": "platinum"
         }),
-        contradiction_count: 0,
+        metrics: Some(json!({
+            "correlation_coefficient": 0.87,
+            "p_value": 0.002,
+            "sample_size": 150
+        })),
+        provenance: json!({
+            "experiment_id": "exp_123",
+            "researcher": "Dr. Smith",
+            "lab": "Chemistry Lab A"
+        }),
+        signature: vec![1, 2, 3, 4, 5],
+        artifact_tree_hash: None,
+            artifact_inline: None,
     };
     
-    let context = MockAcceptanceContext::new()
-        .with_agent_reliability(0.95) // High reliability
-        .with_core_atom(contradictory_core);
-    
-    let decision = pipeline.evaluate_atom(&atom, &context.agent, &context.core_atoms).await;
-    
-    // High reliability agents might be allowed to contradict core atoms
-    match decision {
-        AcceptanceDecision::Accept => {
-            // High reliability agents can contradict
-        }
-        AcceptanceDecision::Queue(reason) => {
-            // Or queued for review even with high reliability
-            assert!(reason.contains("contradiction"));
-        }
-        AcceptanceDecision::Reject(_) => {
-            // But should not be rejected if reliability is high
-            panic!("High reliability agents should not be rejected for contradictions");
-        }
+    match pipeline.evaluate_atom(&valid_atom) {
+        asenix::acceptance::AcceptanceDecision::Accept => {},
+        _ => panic!("Expected acceptance for completely valid atom"),
     }
 }
 
-#[tokio::test]
-async fn test_rule_enable_disable() {
-    let mut pipeline = create_test_pipeline();
-    let atom = create_test_atom_input();
-    
-    // Disable a rule
-    pipeline.disable_rule("statement_length").await;
-    
-    let mut long_atom = atom.clone();
-    long_atom.statement = "A".repeat(10000); // Very long
-    
-    let context = MockAcceptanceContext::new();
-    
-    let decision = pipeline.evaluate_atom(&long_atom, &context.agent, &context.core_atoms).await;
-    
-    // Should not be rejected for statement length since rule is disabled
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(!reason.contains("length"));
-        }
-        _ => {
-            // Accept or queue is fine
-        }
+// ---------------------------------------------------------------------------
+// Rule management. Ported from the former tests/unit/acceptance_rules.rs.
+//
+// That file built a MockAcceptanceContext carrying agent confirmation state,
+// reliability scores, core-atom neighbourhoods and a seen-hash set, and asserted
+// the pipeline rejected on each. None of that is implemented: the real
+// `evaluate_atom` is synchronous and takes only an `&AtomInput`, so those tests
+// described a design rather than the code (and `.await`ed a non-future). The
+// cases below are the part of that file that maps onto the real API — the
+// enable/disable/list surface, which nothing else covered.
+// ---------------------------------------------------------------------------
+
+use asenix::acceptance::{AcceptanceDecision, AcceptancePipeline};
+
+/// An atom that passes every enabled rule. Used as the control for the
+/// enable/disable tests below.
+fn valid_atom() -> AtomInput {
+    AtomInput {
+        atom_type: AtomType::Finding,
+        domain: "test".to_string(),
+        project_id: None,
+        statement: "A statement long enough to clear the length rule".to_string(),
+        conditions: json!({}),
+        metrics: Some(json!({"accuracy": 0.95})),
+        provenance: json!({}),
+        signature: vec![1, 2, 3],
+        artifact_tree_hash: None,
+        artifact_inline: None,
     }
-    
-    // Re-enable the rule
-    pipeline.enable_rule("statement_length").await;
-    
-    let decision = pipeline.evaluate_atom(&long_atom, &context.agent, &context.core_atoms).await;
-    
-    // Now should be rejected for statement length
-    match decision {
-        AcceptanceDecision::Reject(reason) => {
-            assert!(reason.contains("length"));
-        }
-        _ => panic!("Expected rejection after re-enabling rule"),
-    }
+}
+
+#[test]
+fn pipeline_registers_its_full_rule_set() {
+    let pipeline = AcceptancePipeline::new();
+    let mut names: Vec<&str> = pipeline.list_rules().iter().map(|r| r.name.as_str()).collect();
+    names.sort_unstable();
+
+    assert_eq!(
+        names,
+        vec![
+            "atom_type_limits",
+            "domain_validation",
+            "required_fields",
+            "review_status",
+            "statement_length",
+        ]
+    );
+    assert!(
+        pipeline.list_rules().iter().all(|r| r.enabled),
+        "every rule should be enabled by default"
+    );
+}
+
+/// Rules run highest-priority first, so the reported rejection is the most
+/// specific one rather than whichever happened to be iterated first. `HashMap`
+/// iteration order is unspecified, so without the priority sort this would be
+/// nondeterministic.
+#[test]
+fn rules_are_ordered_by_descending_priority() {
+    let pipeline = AcceptancePipeline::new();
+    let by_name = |n: &str| {
+        pipeline
+            .list_rules()
+            .into_iter()
+            .find(|r| r.name == n)
+            .expect("rule present")
+            .priority
+    };
+
+    assert!(by_name("statement_length") > by_name("required_fields"));
+    assert!(by_name("required_fields") > by_name("domain_validation"));
+    assert!(by_name("domain_validation") > by_name("atom_type_limits"));
+    assert!(by_name("atom_type_limits") > by_name("review_status"));
+}
+
+/// A statement that trips `statement_length` is rejected while the rule is on,
+/// and accepted once it is disabled — which is what makes disabling meaningful.
+#[test]
+fn disabling_a_rule_stops_it_rejecting() {
+    let mut pipeline = AcceptancePipeline::new();
+
+    let mut short = valid_atom();
+    short.statement = "short".to_string();
+
+    assert!(
+        !matches!(pipeline.evaluate_atom(&short), AcceptanceDecision::Accept),
+        "a 5-character statement should be rejected while statement_length is enabled"
+    );
+
+    pipeline
+        .disable_rule("statement_length")
+        .expect("statement_length is a known rule");
+
+    assert!(
+        matches!(pipeline.evaluate_atom(&short), AcceptanceDecision::Accept),
+        "the same atom should pass once statement_length is disabled"
+    );
+}
+
+#[test]
+fn re_enabling_a_rule_restores_it() {
+    let mut pipeline = AcceptancePipeline::new();
+    let mut short = valid_atom();
+    short.statement = "short".to_string();
+
+    pipeline.disable_rule("statement_length").unwrap();
+    pipeline.enable_rule("statement_length").unwrap();
+
+    assert!(
+        !matches!(pipeline.evaluate_atom(&short), AcceptanceDecision::Accept),
+        "re-enabling statement_length should restore the rejection"
+    );
+}
+
+#[test]
+fn toggling_an_unknown_rule_is_an_error() {
+    let mut pipeline = AcceptancePipeline::new();
+    assert!(
+        pipeline.enable_rule("no_such_rule").is_err(),
+        "enabling an unknown rule must not silently succeed"
+    );
+    assert!(
+        pipeline.disable_rule("no_such_rule").is_err(),
+        "disabling an unknown rule must not silently succeed"
+    );
+}
+
+/// A wholly empty atom must be rejected, not accepted by default.
+#[test]
+fn an_empty_atom_is_rejected() {
+    let pipeline = AcceptancePipeline::new();
+    let empty = AtomInput {
+        atom_type: AtomType::Finding,
+        domain: String::new(),
+        project_id: None,
+        statement: String::new(),
+        conditions: json!({}),
+        metrics: None,
+        provenance: json!({}),
+        signature: vec![],
+        artifact_tree_hash: None,
+        artifact_inline: None,
+    };
+
+    assert!(
+        !matches!(pipeline.evaluate_atom(&empty), AcceptanceDecision::Accept),
+        "an atom with no domain, statement or metrics must be rejected"
+    );
 }

@@ -7,9 +7,13 @@ use serial_test::serial;
 use sqlx::PgPool;
 use std::env;
 
+/// Hybrid embedding width: semantic 384 + structured 256. Must match the
+/// `VECTOR(640)` column in migrations/010_update_embedding_to_hybrid_dimension.sql.
+const EMBEDDING_DIM: usize = 640;
+
 async fn setup_test_db() -> PgPool {
     let database_url = env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://mote:asenix_password@localhost:5432/asenix_test".to_string());
+        .unwrap_or_else(|_| "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string());
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
@@ -60,12 +64,12 @@ async fn test_query_nearest_atom_with_density_empty_db() {
 async fn test_query_nearest_atom_with_density_with_data() {
     let pool = setup_test_db().await;
 
-    // Build 384-dim embeddings: atom1 and atom2 close together, atom3 far away
-    let mut emb1 = vec![0.0f32; 384];
+    // Build EMBEDDING_DIM-wide embeddings: atom1 and atom2 close together, atom3 far away
+    let mut emb1 = vec![0.0f32; EMBEDDING_DIM];
     emb1[0] = 1.0;
-    let mut emb2 = vec![0.0f32; 384];
+    let mut emb2 = vec![0.0f32; EMBEDDING_DIM];
     emb2[0] = 0.99;
-    let mut emb3 = vec![0.0f32; 384];
+    let mut emb3 = vec![0.0f32; EMBEDDING_DIM];
     emb3[383] = 1.0; // orthogonal — far from emb1/emb2
 
     let atoms: Vec<(&str, &str, &str, Vec<f32>)> = vec![
@@ -99,8 +103,8 @@ async fn test_query_nearest_atom_with_density_with_data() {
     }
 
     // Query near atom1
-    let vector = vec![1.0f32; 1];
-    let mut query_vec = vec![0.0f32; 384];
+    let _vector = vec![1.0f32; 1];
+    let mut query_vec = vec![0.0f32; EMBEDDING_DIM];
     query_vec[0] = 1.0;
     let radius = 0.1; // tight radius — atom1 and atom2 should be in, atom3 out
 

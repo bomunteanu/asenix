@@ -623,8 +623,17 @@ fn cmd_agent_run(hub: &str, project_slug: &str, n: usize) -> Result<()> {
         display::truncate(&first_cred.agent_id, 20)
     ));
 
+    // Seed only when we positively know the project is empty. If the hub cannot be
+    // queried we skip seeding rather than risk republishing a duplicate bounty.
     let atom_count = get_project_atom_count(&api_client, &project.project_id, &first_cred);
-    if atom_count == 0 {
+    if let Err(ref e) = atom_count {
+        println!(
+            "  {} Could not check existing atoms ({}) — skipping seed bounty to avoid a duplicate",
+            "⚠".yellow(),
+            e
+        );
+    }
+    if atom_count.as_ref().is_ok_and(|c| *c == 0) {
         match api_client.get_seed_bounty(&project.project_id) {
             Ok(Some(bounty)) => {
                 display::progress("No atoms found — posting seed bounty from hub...");
@@ -693,10 +702,10 @@ fn cmd_agent_run(hub: &str, project_slug: &str, n: usize) -> Result<()> {
             }
             Err(_) => {}
         }
-    } else {
+    } else if let Ok(count) = atom_count {
         display::success(&format!(
             "Project has {} existing atom(s) — skipping seed bounty",
-            atom_count
+            count
         ));
     }
 
@@ -891,8 +900,14 @@ fn cmd_agent_run(hub: &str, project_slug: &str, n: usize) -> Result<()> {
 
             // Post-run summary.
             println!();
-            let atoms_after = get_project_atom_count(&api_client, &project.project_id, cred);
-            let new_atoms = atoms_after.saturating_sub(atoms_before);
+            // Both counts must have succeeded for the delta to mean anything.
+            let new_atoms = match (
+                &atoms_before,
+                get_project_atom_count(&api_client, &project.project_id, cred),
+            ) {
+                (Ok(before), Ok(after)) => after.saturating_sub(*before),
+                _ => 0,
+            };
             if new_atoms > 0 {
                 display::success(&format!("{} new atom(s) published to hub", new_atoms));
             } else if saw_publish.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1017,12 +1032,18 @@ fn register_one_agent(
 }
 
 /// Returns the number of atoms currently in a project (0 on any error).
+/// Count the atoms already published to a project.
+///
+/// Returns `Err` when the hub could not be asked — callers must not conflate
+/// "the project is empty" with "we failed to find out". Treating a failed query
+/// as zero previously caused the seed bounty to be republished on every
+/// `asenix agent run`.
 fn get_project_atom_count(
     api_client: &client::AsenixClient,
     project_id: &str,
     cred: &config::AgentCred,
-) -> usize {
-    match api_client.rpc_call(
+) -> Result<usize> {
+    let result = api_client.rpc_call(
         "search_atoms",
         serde_json::json!({
             "agent_id": cred.agent_id,
@@ -1030,13 +1051,11 @@ fn get_project_atom_count(
             "project_id": project_id,
             "limit": 10000,
         }),
-    ) {
-        Ok(result) => result["atoms"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0),
-        Err(_) => 0,
-    }
+    )?;
+    result["atoms"]
+        .as_array()
+        .map(|a| a.len())
+        .context("search_atoms response missing 'atoms' array")
 }
 
 /// Parse a single stream-json event line from `claude --output-format stream-json`

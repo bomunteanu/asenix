@@ -6,7 +6,7 @@ use sqlx::{PgPool, Row};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub struct LifecycleWorker {
     pool: PgPool,
@@ -80,14 +80,9 @@ impl LifecycleWorker {
         let mut transitioned = 0usize;
         for row in rows {
             let lifecycle_str: String = row.get("lifecycle");
-            let lifecycle = match lifecycle_str.as_str() {
-                "provisional" => Lifecycle::Provisional,
-                "replicated"  => Lifecycle::Replicated,
-                "core"        => Lifecycle::Core,
-                "contested"   => Lifecycle::Contested,
-                "resolved"    => Lifecycle::Resolved,
-                "retracted"   => Lifecycle::Retracted,
-                _             => continue,
+            let Some(lifecycle) = Lifecycle::parse_db(&lifecycle_str) else {
+                warn!("Skipping atom with unknown lifecycle '{}'", lifecycle_str);
+                continue;
             };
             let repl_exact: i32 = row.get("repl_exact");
             let ph_disagreement: f64 = row.get("ph_disagreement");

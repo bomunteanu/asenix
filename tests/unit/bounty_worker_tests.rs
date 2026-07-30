@@ -9,11 +9,27 @@
 //!     nearby atoms (dense domain).
 //!  3. A domain with zero atoms is simply skipped — no bounty, no error.
 
+use asenix::config::RadiusConfig;
+use asenix::embedding::calibration::RadiusCalibrator;
 use asenix::workers::bounty::BountyWorker;
 use pgvector::Vector;
 use serial_test::serial;
 use sqlx::PgPool;
 use std::env;
+
+/// Hybrid embedding width: semantic 384 + structured 256. Must match the
+/// `VECTOR(640)` column in migrations/010_update_embedding_to_hybrid_dimension.sql.
+const EMBEDDING_DIM: usize = 640;
+
+/// A calibrator pinned to `radius`. These tests assert on exact neighbourhood
+/// behaviour, so they opt out of corpus-measured radii.
+fn fixed_calibrator(radius: f64) -> RadiusCalibrator {
+    RadiusCalibrator::new(RadiusConfig {
+        auto: false,
+        fixed: radius,
+        ..RadiusConfig::default()
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -21,7 +37,7 @@ use std::env;
 
 async fn setup_test_db() -> PgPool {
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
-        "postgres://mote:mote_password@localhost:5432/mote_test".to_string()
+        "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string()
     });
 
     let pool = sqlx::PgPool::connect(&database_url)
@@ -40,7 +56,7 @@ async fn setup_test_db() -> PgPool {
     // Insert a test author agent.
     sqlx::query(
         "INSERT INTO agents (agent_id, public_key, confirmed, created_at) \
-         VALUES ('test-agent', decode('deadbeef', 'hex'), true, NOW()) \
+         VALUES ('test-agent', 'asenix-test-author-agent'::bytea, true, NOW()) \
          ON CONFLICT (agent_id) DO NOTHING",
     )
     .execute(&pool)
@@ -50,7 +66,7 @@ async fn setup_test_db() -> PgPool {
     pool
 }
 
-/// Insert an atom with a known 384-dim embedding and explicit novelty value.
+/// Insert an atom with a known EMBEDDING_DIM-wide embedding and explicit novelty value.
 async fn insert_atom_with_embedding(
     pool: &PgPool,
     atom_id: &str,
@@ -109,11 +125,11 @@ async fn test_bounty_published_when_novelty_exceeds_threshold() {
 
     // Three atoms in different directions so at least one random sample lands
     // near one of them.
-    let mut emb1 = vec![0.0f32; 384];
+    let mut emb1 = vec![0.0f32; EMBEDDING_DIM];
     emb1[0] = 1.0;
-    let mut emb2 = vec![0.0f32; 384];
+    let mut emb2 = vec![0.0f32; EMBEDDING_DIM];
     emb2[1] = 1.0;
-    let mut emb3 = vec![0.0f32; 384];
+    let mut emb3 = vec![0.0f32; EMBEDDING_DIM];
     emb3[2] = 1.0;
 
     insert_atom_with_embedding(&pool, "a1", "sparse-domain", 0.9, emb1).await;
@@ -128,10 +144,9 @@ async fn test_bounty_published_when_novelty_exceeds_threshold() {
         pool.clone(),
         0.7,    // novelty_threshold
         20,     // exploration_samples
-        0.001,  // exploration_density_radius (tiny — low density guaranteed)
-        384,    // embedding_dimension
+        EMBEDDING_DIM,
         1000,   // sparse_region_max_atoms
-        0.5,    // neighbourhood_radius
+        fixed_calibrator(0.001), // tiny radius — low density guaranteed
     );
 
     let count = worker
@@ -160,7 +175,7 @@ async fn test_bounty_skipped_when_region_is_dense() {
 
     // 8 basis-vector atoms covering 8 orthogonal directions.
     for i in 0..8usize {
-        let mut emb = vec![0.0f32; 384];
+        let mut emb = vec![0.0f32; EMBEDDING_DIM];
         emb[i] = 1.0;
         insert_atom_with_embedding(
             &pool,
@@ -179,10 +194,9 @@ async fn test_bounty_skipped_when_region_is_dense() {
         pool.clone(),
         0.7,   // novelty_threshold (mean novelty 0.9 qualifies)
         30,    // exploration_samples (many tries, all should be dense)
-        1.9,   // exploration_density_radius (large — finds many neighbours)
-        384,   // embedding_dimension
+        EMBEDDING_DIM,
         3,     // sparse_region_max_atoms (strict — only <3 counts as sparse)
-        0.5,   // neighbourhood_radius
+        fixed_calibrator(1.9), // large radius — finds many neighbours
     );
 
     let count = worker
@@ -209,10 +223,9 @@ async fn test_zero_atom_domain_ignored() {
         pool.clone(),
         0.7,  // novelty_threshold
         5,    // exploration_samples
-        0.5,  // exploration_density_radius
-        384,  // embedding_dimension
+        EMBEDDING_DIM,
         3,    // sparse_region_max_atoms
-        0.5,  // neighbourhood_radius
+        fixed_calibrator(0.5),
     );
 
     let count = worker
@@ -221,4 +234,106 @@ async fn test_zero_atom_domain_ignored() {
         .expect("run_bounty_tick should succeed on empty DB");
 
     assert_eq!(count, 0, "Expected 0 bounties for empty DB");
+}
+
+/// Repeated ticks must not pile up duplicate bounties for the same region.
+///
+/// The worker runs on a timer, and the condition it reacts to — a sparse region —
+/// persists until an agent actually explores it. Without a dedup guard every tick
+/// published another bounty for the same region, so a hub left running
+/// accumulated hundreds of identical bounty atoms.
+#[serial]
+#[tokio::test]
+async fn test_repeated_ticks_do_not_duplicate_bounties() {
+    let pool = setup_test_db().await;
+
+    // Exactly one embedded atom, so every sampled region resolves to the same
+    // nearest atom. With two atoms the worker would legitimately publish a second
+    // bounty for the second region, which is not what this test is about.
+    let mut emb1 = vec![0.0f32; EMBEDDING_DIM];
+    emb1[0] = 1.0;
+    insert_atom_with_embedding(&pool, "dedup-a1", "dedup-domain", 0.9, emb1).await;
+
+    let worker = BountyWorker::new(
+        pool.clone(),
+        0.7,
+        20,
+        EMBEDDING_DIM,
+        1000, // every region counts as sparse
+        fixed_calibrator(0.001),
+    );
+
+    let first = worker.run_bounty_tick().await.expect("first tick failed");
+    assert!(first > 0, "first tick should publish a bounty, got {}", first);
+    let after_first = count_bounty_atoms(&pool, "dedup-domain").await;
+    assert!(after_first > 0);
+
+    // Three more ticks against unchanged conditions.
+    for tick in 2..=4 {
+        let n = worker
+            .run_bounty_tick()
+            .await
+            .unwrap_or_else(|e| panic!("tick {} failed: {}", tick, e));
+        assert_eq!(
+            n, 0,
+            "tick {} should publish nothing — the region already has an open bounty",
+            tick
+        );
+    }
+
+    assert_eq!(
+        count_bounty_atoms(&pool, "dedup-domain").await,
+        after_first,
+        "repeated ticks must not add bounty atoms"
+    );
+}
+
+/// A bounty must land in the same project as the region it is about, otherwise it
+/// is invisible to every project-scoped survey and useless to the agents it was
+/// published for.
+#[serial]
+#[tokio::test]
+async fn test_bounty_inherits_project_of_the_region() {
+    let pool = setup_test_db().await;
+
+    sqlx::query(
+        "INSERT INTO projects (project_id, name, slug, created_at) \
+         VALUES ('proj_bounty', 'Bounty Test', 'bounty-test', NOW()) \
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert project");
+
+    let mut emb = vec![0.0f32; EMBEDDING_DIM];
+    emb[0] = 1.0;
+    insert_atom_with_embedding(&pool, "proj-a1", "proj-domain", 0.9, emb).await;
+    sqlx::query("UPDATE atoms SET project_id = 'proj_bounty' WHERE atom_id = 'proj-a1'")
+        .execute(&pool)
+        .await
+        .expect("assign project");
+
+    let worker = BountyWorker::new(
+        pool.clone(),
+        0.7,
+        20,
+        EMBEDDING_DIM,
+        1000,
+        fixed_calibrator(0.001),
+    );
+
+    let count = worker.run_bounty_tick().await.expect("tick failed");
+    assert!(count > 0, "expected a bounty to be published");
+
+    let scoped: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM atoms WHERE type = 'bounty' AND project_id = 'proj_bounty'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count scoped bounties");
+
+    assert!(
+        scoped > 0,
+        "bounty must inherit project_id 'proj_bounty' from the region's nearest atom"
+    );
 }

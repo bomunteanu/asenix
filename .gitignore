@@ -1,8 +1,10 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
 .fastembed_cache/
+# Cargo.lock IS committed: this crate ships binaries (asenix, asenix-server), so
+# reproducible builds matter. Leaving it out let pgvector float to a release built
+# against a different sqlx and broke `cargo build` on a fresh clone.
 
 # Test reports
 test_report.json

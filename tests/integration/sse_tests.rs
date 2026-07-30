@@ -7,8 +7,7 @@ use super::{initialize_session, make_tool_call};
 // We need direct access to AppState to subscribe to the broadcast channel.
 use std::sync::Arc;
 use std::env;
-use tokio::sync::{mpsc, broadcast};
-use asenix::config::Config;
+use tokio::sync::broadcast;
 use asenix::state::{AppState, SseEvent};
 use asenix::api;
 use asenix::db::pool::create_pool;
@@ -20,54 +19,12 @@ async fn setup_test_app_with_sse() -> (Router, broadcast::Receiver<SseEvent>) {
     let database_url = env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string());
 
-    let config = Config {
-        hub: asenix::config::HubConfig {
-            name: "test-hub".to_string(),
-            domain: "test.asenix".to_string(),
-            listen_address: "127.0.0.1:8080".to_string(),
-            embedding_endpoint: "http://localhost:11434".to_string(),
-            embedding_model: "nomic-embed-text".to_string(),
-            embedding_dimension: 384,
-            structured_vector_reserved_dims: 10,
-            dims_per_numeric_key: 2,
-            dims_per_categorical_key: 1,
-            neighbourhood_radius: 0.1,
-            summary_llm_endpoint: Some("http://localhost:11434".to_string()),
-            summary_llm_model: Some("llama2".to_string()),
-            artifact_storage_path: "./test_artifacts".to_string(),
-            max_artifact_blob_bytes: 1048576,
-            max_artifact_storage_per_agent_bytes: 10485760,
-        },
-        pheromone: asenix::config::PheromoneConfig {
-            decay_half_life_hours: 24,
-            attraction_cap: 10.0,
-            novelty_radius: 0.5,
-            disagreement_threshold: 0.8,
-            exploration_samples: 10,
-            exploration_density_radius: 0.5,
-        },
-        trust: asenix::config::TrustConfig {
-            reliability_threshold: 0.7,
-            independence_ancestry_depth: 5,
-            probation_atom_count: 10,
-            max_atoms_per_hour: 100,
-        },
-        workers: asenix::config::WorkersConfig {
-            embedding_pool_size: 4,
-            decay_interval_minutes: 60,
-            claim_ttl_hours: 24,
-            staleness_check_interval_minutes: 30,
-            bounty_needed_novelty_threshold: 0.7,
-            bounty_sparse_region_max_atoms: 3,
-            lifecycle_check_interval_minutes: 60,
-            metrics_collection_interval_seconds: 30,
-        },
-        acceptance: asenix::config::AcceptanceConfig {
-            required_provenance_fields: vec![],
-        },
-        mcp: asenix::config::McpConfig {
-            allowed_origins: vec!["http://localhost:3000".to_string()],
-        },
+    let config = {
+        let mut c = crate::test_config();
+        c.hub.embedding_dimension = 384;
+        c.acceptance.required_provenance_fields = vec![];
+        c.mcp.allowed_origins = vec!["http://localhost:3000".to_string()];
+        c
     };
 
     let pool = create_pool(&config, &database_url).await.expect("pool");

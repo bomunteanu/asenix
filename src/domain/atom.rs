@@ -37,7 +37,7 @@ pub struct Atom {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AtomType {
     Hypothesis,
     Finding,
@@ -62,7 +62,35 @@ impl std::fmt::Display for AtomType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl AtomType {
+    /// Every variant, in declaration order. Used to assert `Display`/`parse_db`
+    /// stay in sync with the database CHECK constraint.
+    pub const ALL: [AtomType; 7] = [
+        AtomType::Hypothesis,
+        AtomType::Finding,
+        AtomType::NegativeResult,
+        AtomType::Delta,
+        AtomType::ExperimentLog,
+        AtomType::Synthesis,
+        AtomType::Bounty,
+    ];
+
+    /// Parse the `atoms.type` column. Inverse of `Display`.
+    pub fn parse_db(s: &str) -> Option<Self> {
+        Some(match s {
+            "hypothesis" => AtomType::Hypothesis,
+            "finding" => AtomType::Finding,
+            "negative_result" => AtomType::NegativeResult,
+            "delta" => AtomType::Delta,
+            "experiment_log" => AtomType::ExperimentLog,
+            "synthesis" => AtomType::Synthesis,
+            "bounty" => AtomType::Bounty,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum EmbeddingStatus {
     Pending,
     Ready,
@@ -74,6 +102,19 @@ impl std::fmt::Display for EmbeddingStatus {
             EmbeddingStatus::Pending => write!(f, "pending"),
             EmbeddingStatus::Ready => write!(f, "ready"),
         }
+    }
+}
+
+impl EmbeddingStatus {
+    pub const ALL: [EmbeddingStatus; 2] = [EmbeddingStatus::Pending, EmbeddingStatus::Ready];
+
+    /// Parse the `atoms.embedding_status` column. Inverse of `Display`.
+    pub fn parse_db(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => EmbeddingStatus::Pending,
+            "ready" => EmbeddingStatus::Ready,
+            _ => return None,
+        })
     }
 }
 
@@ -97,6 +138,36 @@ impl std::fmt::Display for Lifecycle {
             Lifecycle::Resolved => write!(f, "resolved"),
             Lifecycle::Retracted => write!(f, "retracted"),
         }
+    }
+}
+
+impl Lifecycle {
+    /// Every variant. Must match the `atoms_lifecycle_check` CHECK constraint
+    /// (see migrations/013_fix_lifecycle_constraint.sql).
+    pub const ALL: [Lifecycle; 6] = [
+        Lifecycle::Provisional,
+        Lifecycle::Replicated,
+        Lifecycle::Core,
+        Lifecycle::Contested,
+        Lifecycle::Resolved,
+        Lifecycle::Retracted,
+    ];
+
+    /// Parse the `atoms.lifecycle` column. Inverse of `Display`.
+    ///
+    /// Anything that reads this column must go through here. Hand-rolled copies of
+    /// this match previously omitted `Resolved`/`Retracted`, which made whole
+    /// queries fail once the lifecycle worker promoted a single atom.
+    pub fn parse_db(s: &str) -> Option<Self> {
+        Some(match s {
+            "provisional" => Lifecycle::Provisional,
+            "replicated" => Lifecycle::Replicated,
+            "core" => Lifecycle::Core,
+            "contested" => Lifecycle::Contested,
+            "resolved" => Lifecycle::Resolved,
+            "retracted" => Lifecycle::Retracted,
+            _ => return None,
+        })
     }
 }
 

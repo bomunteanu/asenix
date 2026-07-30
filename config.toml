@@ -11,7 +11,6 @@ embedding_dimension = 384
 structured_vector_reserved_dims = 256
 dims_per_numeric_key = 4
 dims_per_categorical_key = 16
-neighbourhood_radius = 0.75  # empirically calibrated: actual min pairwise cosine distance ~0.65 for 640-dim hybrid embeddings; 0.75 gives ~1-5 neighbours per atom
 # Optional LLM for summaries
 # summary_llm_endpoint = "http://localhost:8081/completions"
 # summary_llm_model = "gpt-3.5-turbo"
@@ -19,10 +18,22 @@ neighbourhood_radius = 0.75  # empirically calibrated: actual min pairwise cosin
 [pheromone]
 decay_half_life_atoms = 50  # attraction halves every 50 atoms published in the same domain
 attraction_cap = 100.0
-novelty_radius = 0.75
 disagreement_threshold = 0.5
 exploration_samples = 10
-exploration_density_radius = 0.75
+
+# How far apart two atoms can be and still count as neighbours.
+#
+# You should not need to touch this. The hub measures the radius from its own
+# corpus instead of asking you to guess a cosine distance — the right distance
+# depends on the embedding dimension, which encoder is configured, and how dense
+# the corpus has become, so a hardcoded number goes stale.
+#
+# The one knob that expresses intent is target_neighbours. Everything else is a
+# safety rail. See src/embedding/calibration.rs.
+[radius]
+auto = true
+target_neighbours = 5   # aim for ~this many neighbours per atom; raise for broader neighbourhoods
+recalibrate_interval_minutes = 15
 
 [trust]
 reliability_threshold = 0.3

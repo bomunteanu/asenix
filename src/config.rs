@@ -9,6 +9,10 @@ pub struct Config {
     pub workers: WorkersConfig,
     pub acceptance: AcceptanceConfig,
     pub mcp: McpConfig,
+    /// Neighbourhood radius policy. Optional: omit the `[radius]` section
+    /// entirely and the defaults auto-calibrate.
+    #[serde(default)]
+    pub radius: RadiusConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,7 +26,6 @@ pub struct HubConfig {
     pub structured_vector_reserved_dims: usize,
     pub dims_per_numeric_key: usize,
     pub dims_per_categorical_key: usize,
-    pub neighbourhood_radius: f64,
     pub summary_llm_endpoint: Option<String>,
     pub summary_llm_model: Option<String>,
     pub artifact_storage_path: String,
@@ -34,10 +37,8 @@ pub struct HubConfig {
 pub struct PheromoneConfig {
     pub decay_half_life_atoms: u64,
     pub attraction_cap: f64,
-    pub novelty_radius: f64,
     pub disagreement_threshold: f64,
     pub exploration_samples: u32,
-    pub exploration_density_radius: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +77,118 @@ pub struct McpConfig {
     pub allowed_origins: Vec<String>,
 }
 
+/// How the hub decides what counts as a neighbour in embedding space.
+///
+/// The point of this section is that you should not have to set a cosine
+/// distance by hand. State how many neighbours a neighbourhood ought to contain
+/// and the hub measures the corresponding distance from its own corpus — see
+/// `src/embedding/calibration.rs` for the method and why absolute distances do
+/// not transfer between corpora.
+///
+/// Every field has a default; the whole section is optional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadiusConfig {
+    /// Measure the radius from the corpus (`true`, the default) or pin it to
+    /// `fixed` (`false`).
+    pub auto: bool,
+
+    /// Radius used when `auto = false`. Ignored otherwise.
+    pub fixed: f64,
+
+    /// The actual knob: roughly how many atoms a neighbourhood should contain.
+    /// Raise it for broader, better-connected neighbourhoods; lower it for
+    /// tighter ones. This replaces tuning a distance by trial and error.
+    pub target_neighbours: usize,
+
+    /// Atoms sampled per calibration. Larger is steadier but costs more per
+    /// refresh; the cost is `sample_size` index-ordered kNN probes.
+    pub sample_size: usize,
+
+    /// Which quantile of the k-dist distribution to take. 0.5 (median) makes a
+    /// typical atom have about `target_neighbours` neighbours. Raising it toward
+    /// 0.9 makes sure even sparse atoms find neighbours, at the cost of dense
+    /// regions returning more.
+    pub percentile: f64,
+
+    /// Hard floor on the calibrated radius. Stops a corpus full of near
+    /// duplicates from collapsing the radius to ~0, where nothing is a neighbour.
+    pub min: f64,
+
+    /// Hard ceiling. Cosine distance maxes out at 2.0; anything near that makes
+    /// the entire corpus one neighbourhood.
+    pub max: f64,
+
+    /// Radius used before there are enough atoms to measure anything — the
+    /// cold-start value for a brand-new project.
+    pub bootstrap: f64,
+
+    /// Minimum embedded atoms in scope before calibration is attempted.
+    pub min_atoms: usize,
+
+    /// How often the calibration worker refreshes. Radius drifts as the corpus
+    /// grows, so this does not need to be frequent.
+    pub recalibrate_interval_minutes: u64,
+}
+
+impl RadiusConfig {
+    /// Cosine distance is bounded by 2.0, so every radius here is checked against
+    /// that rather than 1.0.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.target_neighbours == 0 {
+            anyhow::bail!("radius.target_neighbours must be > 0");
+        }
+        if self.sample_size == 0 {
+            anyhow::bail!("radius.sample_size must be > 0");
+        }
+        if self.percentile <= 0.0 || self.percentile > 1.0 {
+            anyhow::bail!("radius.percentile must be in (0.0, 1.0]");
+        }
+        if self.min <= 0.0 || self.min > 2.0 {
+            anyhow::bail!("radius.min must be in (0.0, 2.0]");
+        }
+        if self.max <= 0.0 || self.max > 2.0 {
+            anyhow::bail!("radius.max must be in (0.0, 2.0]");
+        }
+        if self.min > self.max {
+            anyhow::bail!(
+                "radius.min ({}) must not exceed radius.max ({})",
+                self.min,
+                self.max
+            );
+        }
+        if self.bootstrap <= 0.0 || self.bootstrap > 2.0 {
+            anyhow::bail!("radius.bootstrap must be in (0.0, 2.0]");
+        }
+        if self.fixed <= 0.0 || self.fixed > 2.0 {
+            anyhow::bail!("radius.fixed must be in (0.0, 2.0]");
+        }
+        if self.recalibrate_interval_minutes == 0 {
+            anyhow::bail!("radius.recalibrate_interval_minutes must be > 0");
+        }
+        Ok(())
+    }
+}
+
+impl Default for RadiusConfig {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            // Matches the value the three former hand-tuned radii had converged on,
+            // so a hub pinned to `auto = false` behaves exactly as it did before.
+            fixed: 0.75,
+            target_neighbours: 5,
+            sample_size: 200,
+            percentile: 0.5,
+            min: 0.05,
+            max: 1.0,
+            bootstrap: 0.75,
+            min_atoms: 25,
+            recalibrate_interval_minutes: 15,
+        }
+    }
+}
+
 impl Config {
     pub fn load_from_file(path: &PathBuf) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
@@ -110,22 +223,18 @@ impl Config {
         if self.pheromone.attraction_cap <= 0.0 {
             anyhow::bail!("attraction_cap must be > 0");
         }
-        if self.pheromone.novelty_radius <= 0.0 || self.pheromone.novelty_radius > 1.0 {
-            anyhow::bail!("novelty_radius must be between 0.0 and 1.0");
-        }
         if self.pheromone.disagreement_threshold < 0.0 || self.pheromone.disagreement_threshold > 1.0 {
             anyhow::bail!("disagreement_threshold must be between 0.0 and 1.0");
         }
         if self.pheromone.exploration_samples == 0 {
             anyhow::bail!("exploration_samples must be > 0");
         }
-        if self.pheromone.exploration_density_radius <= 0.0 || self.pheromone.exploration_density_radius > 2.0 {
-            anyhow::bail!("exploration_density_radius must be between 0.0 and 2.0");
-        }
         if self.workers.bounty_needed_novelty_threshold < 0.0 || self.workers.bounty_needed_novelty_threshold > 1.0 {
             anyhow::bail!("bounty_needed_novelty_threshold must be between 0.0 and 1.0");
         }
-        
+
+        self.radius.validate()?;
+
         Ok(())
     }
 

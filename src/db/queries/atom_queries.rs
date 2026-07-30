@@ -1,6 +1,6 @@
 use crate::error::{MoteError, Result};
 use crate::domain::atom::{Atom, AtomInput, AtomType};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use crate::crypto::hashing::compute_atom_id;
 
 pub async fn publish_atom(
@@ -173,72 +173,11 @@ pub async fn search_atoms(
     }
 
     let rows = query_builder.fetch_all(pool).await?;
-    
-    let mut atoms = Vec::new();
-    for row in rows {
-        let atom_type_str: String = row.get("type");
-        let atom_type = match atom_type_str.as_str() {
-            "hypothesis" => AtomType::Hypothesis,
-            "finding" => AtomType::Finding,
-            "negative_result" => AtomType::NegativeResult,
-            "delta" => AtomType::Delta,
-            "experiment_log" => AtomType::ExperimentLog,
-            "synthesis" => AtomType::Synthesis,
-            "bounty" => AtomType::Bounty,
-            _ => return Err(MoteError::Validation(format!("Unknown atom type: {}", atom_type_str))),
-        };
 
-        let lifecycle_str: String = row.get("lifecycle");
-        let lifecycle = match lifecycle_str.as_str() {
-            "provisional" => crate::domain::atom::Lifecycle::Provisional,
-            "replicated" => crate::domain::atom::Lifecycle::Replicated,
-            "core" => crate::domain::atom::Lifecycle::Core,
-            "contested" => crate::domain::atom::Lifecycle::Contested,
-            _ => return Err(MoteError::Validation(format!("Unknown lifecycle: {}", lifecycle_str))),
-        };
-
-        let embedding_status_str: String = row.get("embedding_status");
-        let embedding_status = match embedding_status_str.as_str() {
-            "pending" => crate::domain::atom::EmbeddingStatus::Pending,
-            "ready" => crate::domain::atom::EmbeddingStatus::Ready,
-            _ => return Err(MoteError::Validation(format!("Unknown embedding status: {}", embedding_status_str))),
-        };
-
-        atoms.push(Atom {
-            atom_id: row.get("atom_id"),
-            atom_type,
-            domain: row.get("domain"),
-            project_id: row.get("project_id"),
-            statement: row.get("statement"),
-            conditions: row.get("conditions"),
-            metrics: row.get("metrics"),
-            provenance: row.get("provenance"),
-            author_agent_id: row.get("author_agent_id"),
-            created_at: row.get("created_at"),
-            signature: row.get("signature"),
-            artifact_tree_hash: row.get("artifact_tree_hash"),
-            confidence: row.get::<f32, _>("confidence") as f64,
-            ph_attraction: row.get::<f32, _>("ph_attraction") as f64,
-            ph_repulsion: row.get::<f32, _>("ph_repulsion") as f64,
-            ph_novelty: row.get::<f32, _>("ph_novelty") as f64,
-            ph_disagreement: row.get::<f32, _>("ph_disagreement") as f64,
-            embedding: None, // Skip embedding decoding for now - search doesn't need it
-            embedding_status,
-            repl_exact: row.get("repl_exact"),
-            repl_conceptual: row.get("repl_conceptual"),
-            repl_extension: row.get("repl_extension"),
-            traffic: row.get("traffic"),
-            lifecycle,
-            retracted: row.get("retracted"),
-            retraction_reason: row.get("retraction_reason"),
-            ban_flag: row.get("ban_flag"),
-            archived: row.get("archived"),
-            probationary: row.get("probationary"),
-            summary: row.get("summary"),
-        });
-    }
-
-    Ok(atoms)
+    // Decode via the canonical `atom_from_row`. Do NOT hand-roll a second decoder here:
+    // an earlier copy of this loop omitted the 'resolved' and 'retracted' lifecycle states
+    // added in migration 013, so a single resolved atom made every search fail.
+    rows.into_iter().map(atom_from_row).collect()
 }
 
 pub async fn get_synthesis_atoms(
@@ -262,64 +201,12 @@ pub async fn get_synthesis_atoms(
     }
 
     let rows = query_builder.fetch_all(pool).await?;
-    
-    let mut atoms = Vec::new();
-    for row in rows {
-        let atom_type_str: String = row.get("type");
-        let atom_type = match atom_type_str.as_str() {
-            "synthesis" => AtomType::Synthesis,
-            _ => return Err(MoteError::Validation(format!("Unexpected atom type: {}", atom_type_str))),
-        };
 
-        let lifecycle_str: String = row.get("lifecycle");
-        let lifecycle = match lifecycle_str.as_str() {
-            "provisional" => crate::domain::atom::Lifecycle::Provisional,
-            "replicated" => crate::domain::atom::Lifecycle::Replicated,
-            "core" => crate::domain::atom::Lifecycle::Core,
-            "contested" => crate::domain::atom::Lifecycle::Contested,
-            _ => return Err(MoteError::Validation(format!("Unknown lifecycle: {}", lifecycle_str))),
-        };
-
-        let embedding_status_str: String = row.get("embedding_status");
-        let embedding_status = match embedding_status_str.as_str() {
-            "pending" => crate::domain::atom::EmbeddingStatus::Pending,
-            "ready" => crate::domain::atom::EmbeddingStatus::Ready,
-            _ => return Err(MoteError::Validation(format!("Unknown embedding status: {}", embedding_status_str))),
-        };
-
-        atoms.push(Atom {
-            atom_id: row.get("atom_id"),
-            atom_type,
-            domain: row.get("domain"),
-            project_id: row.get("project_id"),
-            statement: row.get("statement"),
-            conditions: row.get("conditions"),
-            metrics: row.get("metrics"),
-            provenance: row.get("provenance"),
-            author_agent_id: row.get("author_agent_id"),
-            created_at: row.get("created_at"),
-            signature: row.get("signature"),
-            artifact_tree_hash: row.get("artifact_tree_hash"),
-            confidence: row.get::<f32, _>("confidence") as f64,
-            ph_attraction: row.get::<f32, _>("ph_attraction") as f64,
-            ph_repulsion: row.get::<f32, _>("ph_repulsion") as f64,
-            ph_novelty: row.get::<f32, _>("ph_novelty") as f64,
-            ph_disagreement: row.get::<f32, _>("ph_disagreement") as f64,
-            embedding: None, // Skip embedding decoding for now - synthesis doesn't need it
-            embedding_status,
-            repl_exact: row.get("repl_exact"),
-            repl_conceptual: row.get("repl_conceptual"),
-            repl_extension: row.get("repl_extension"),
-            traffic: row.get("traffic"),
-            lifecycle,
-            retracted: row.get("retracted"),
-            retraction_reason: row.get("retraction_reason"),
-            ban_flag: row.get("ban_flag"),
-            archived: row.get("archived"),
-            probationary: row.get("probationary"),
-            summary: row.get("summary"),
-        });
-    }
+    // Same rule as `search_atoms`: decode through `atom_from_row`, never a local copy.
+    let atoms: Vec<Atom> = rows
+        .into_iter()
+        .map(atom_from_row)
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(atoms)
 }
@@ -374,30 +261,15 @@ pub async fn unban_atom(pool: &PgPool, atom_id: &str) -> Result<()> {
 // Helper function to create Atom from database row
 pub fn atom_from_row(row: sqlx::postgres::PgRow) -> Result<Atom> {
     use sqlx::Row as _;
-    let atom_type = match row.get::<String, _>("type").as_str() {
-        "hypothesis"      => AtomType::Hypothesis,
-        "finding"         => AtomType::Finding,
-        "negative_result" => AtomType::NegativeResult,
-        "delta"           => AtomType::Delta,
-        "experiment_log"  => AtomType::ExperimentLog,
-        "synthesis"       => AtomType::Synthesis,
-        "bounty"          => AtomType::Bounty,
-        t => return Err(MoteError::Validation(format!("Unknown atom type: {}", t))),
-    };
-    let lifecycle = match row.get::<String, _>("lifecycle").as_str() {
-        "provisional" => crate::domain::atom::Lifecycle::Provisional,
-        "replicated"  => crate::domain::atom::Lifecycle::Replicated,
-        "core"        => crate::domain::atom::Lifecycle::Core,
-        "contested"   => crate::domain::atom::Lifecycle::Contested,
-        "resolved"    => crate::domain::atom::Lifecycle::Resolved,
-        "retracted"   => crate::domain::atom::Lifecycle::Retracted,
-        l => return Err(MoteError::Validation(format!("Unknown lifecycle: {}", l))),
-    };
-    let embedding_status = match row.get::<String, _>("embedding_status").as_str() {
-        "pending" => crate::domain::atom::EmbeddingStatus::Pending,
-        "ready"   => crate::domain::atom::EmbeddingStatus::Ready,
-        s => return Err(MoteError::Validation(format!("Unknown embedding status: {}", s))),
-    };
+    let type_str: String = row.get("type");
+    let atom_type = AtomType::parse_db(&type_str)
+        .ok_or_else(|| MoteError::Validation(format!("Unknown atom type: {}", type_str)))?;
+    let lifecycle_str: String = row.get("lifecycle");
+    let lifecycle = crate::domain::atom::Lifecycle::parse_db(&lifecycle_str)
+        .ok_or_else(|| MoteError::Validation(format!("Unknown lifecycle: {}", lifecycle_str)))?;
+    let status_str: String = row.get("embedding_status");
+    let embedding_status = crate::domain::atom::EmbeddingStatus::parse_db(&status_str)
+        .ok_or_else(|| MoteError::Validation(format!("Unknown embedding status: {}", status_str)))?;
     Ok(Atom {
         atom_id: row.get("atom_id"),
         atom_type,

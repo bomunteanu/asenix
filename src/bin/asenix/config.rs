@@ -53,10 +53,6 @@ pub fn auth_path() -> PathBuf {
     asenix_config_dir().join("auth.toml")
 }
 
-pub fn log_path(n: usize) -> PathBuf {
-    logs_dir().join(format!("agent_{}.log", n))
-}
-
 pub fn domains_dir() -> PathBuf {
     asenix_config_dir().join("domains")
 }
@@ -112,27 +108,14 @@ pub fn domain_log_path(domain: &str, n: usize, timestamp: &str) -> PathBuf {
     logs_dir().join(format!("{}_agent_{}_{}.log", domain, n, timestamp))
 }
 
-/// Returns the next available agent number under the given hostname directory.
-pub fn next_agent_n(hostname: &str) -> usize {
-    let dir = agent_creds_dir(hostname);
-    if !dir.exists() {
-        return 1;
-    }
-    let mut n = 1usize;
-    while dir.join(format!("agent_{}.toml", n)).exists() {
-        n += 1;
-    }
-    n
-}
-
-/// Save agent credentials to disk; returns the path written.
-pub fn save_agent_cred(hostname: &str, n: usize, cred: &AgentCred) -> Result<PathBuf> {
-    let dir = agent_creds_dir(hostname);
-    fs::create_dir_all(&dir).context("failed to create credentials directory")?;
-    let path = dir.join(format!("agent_{}.toml", n));
-    let content = toml::to_string(cred).context("failed to serialize credentials")?;
-    fs::write(&path, content).context("failed to write credentials file")?;
-    Ok(path)
+/// Extract the agent number from a credential filename.
+///
+/// Files are named `<domain>_agent_<n>.toml`; the domain itself may contain
+/// underscores, so the split is anchored on the last `_agent_`.
+fn parse_agent_cred_filename(name: &str) -> Option<usize> {
+    let stem = name.strip_suffix(".toml")?;
+    let (_domain, n) = stem.rsplit_once("_agent_")?;
+    n.parse().ok()
 }
 
 /// Load every agent credential found under all hostname subdirectories.
@@ -155,14 +138,13 @@ pub fn load_all_agents() -> Result<Vec<(usize, AgentCred, PathBuf)>> {
             let file = file?;
             let name = file.file_name();
             let name_str = name.to_string_lossy();
-            if !name_str.starts_with("agent_") || !name_str.ends_with(".toml") {
+            // Credential files are `<domain>_agent_<n>.toml` (see
+            // `save_agent_cred_for_domain`). Matching only a bare `agent_` prefix,
+            // as this used to, matched nothing at all — so `asenix agent list` and
+            // `asenix agent stop` always reported zero agents.
+            let Some(n) = parse_agent_cred_filename(&name_str) else {
                 continue;
-            }
-            let n: usize = name_str
-                .strip_prefix("agent_")
-                .and_then(|s| s.strip_suffix(".toml"))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            };
             let content = fs::read_to_string(file.path())?;
             let cred: AgentCred =
                 toml::from_str(&content).context("failed to parse credentials file")?;
@@ -251,11 +233,21 @@ mod tests {
         // dir is dropped here, cleaning up temp files
     }
 
+    fn test_cred(domain: &str) -> AgentCred {
+        AgentCred {
+            agent_id: "abc".to_string(),
+            api_token: "tok".to_string(),
+            hub: "http://localhost:3000".to_string(),
+            domain: domain.to_string(),
+            created_at: "2025-01-01T00:00:00Z".to_string(),
+        }
+    }
+
     #[test]
     #[serial]
     fn next_agent_n_returns_1_when_empty() {
         with_temp_dir(|| {
-            assert_eq!(next_agent_n("testhost"), 1);
+            assert_eq!(next_agent_n_for_domain("testhost", "ml"), 1);
         });
     }
 
@@ -263,17 +255,28 @@ mod tests {
     #[serial]
     fn next_agent_n_increments_past_existing() {
         with_temp_dir(|| {
-            let cred = AgentCred {
-                agent_id: "abc".to_string(),
-                api_token: "tok".to_string(),
-                hub: "http://localhost:3000".to_string(),
-                domain: "ml".to_string(),
-                created_at: "2025-01-01T00:00:00Z".to_string(),
-            };
-            save_agent_cred("testhost", 1, &cred).unwrap();
-            assert_eq!(next_agent_n("testhost"), 2);
-            save_agent_cred("testhost", 2, &cred).unwrap();
-            assert_eq!(next_agent_n("testhost"), 3);
+            let cred = test_cred("ml");
+            save_agent_cred_for_domain("testhost", "ml", 1, &cred).unwrap();
+            assert_eq!(next_agent_n_for_domain("testhost", "ml"), 2);
+            save_agent_cred_for_domain("testhost", "ml", 2, &cred).unwrap();
+            assert_eq!(next_agent_n_for_domain("testhost", "ml"), 3);
+        });
+    }
+
+    /// Agent numbering is per domain: two projects on one host each start at 1.
+    #[test]
+    #[serial]
+    fn next_agent_n_is_scoped_per_domain() {
+        with_temp_dir(|| {
+            save_agent_cred_for_domain("testhost", "ml", 1, &test_cred("ml")).unwrap();
+            save_agent_cred_for_domain("testhost", "ml", 2, &test_cred("ml")).unwrap();
+
+            assert_eq!(next_agent_n_for_domain("testhost", "ml"), 3);
+            assert_eq!(
+                next_agent_n_for_domain("testhost", "biology"),
+                1,
+                "a different domain must not inherit ml's agent numbering"
+            );
         });
     }
 
@@ -288,7 +291,7 @@ mod tests {
                 domain: "biology".to_string(),
                 created_at: "2025-03-15T10:00:00Z".to_string(),
             };
-            let path = save_agent_cred("myhost", 1, &cred).unwrap();
+            let path = save_agent_cred_for_domain("myhost", "biology", 1, &cred).unwrap();
             assert!(path.exists());
 
             let loaded = load_all_agents().unwrap();
@@ -298,6 +301,17 @@ mod tests {
             assert_eq!(loaded_cred.agent_id, "agent-123");
             assert_eq!(loaded_cred.domain, "biology");
         });
+    }
+
+    /// Credential filenames are `<domain>_agent_<n>.toml`. Domains may contain
+    /// underscores, so parsing must anchor on the last `_agent_`.
+    #[test]
+    fn agent_cred_filenames_parse_their_index() {
+        assert_eq!(parse_agent_cred_filename("ml_agent_1.toml"), Some(1));
+        assert_eq!(parse_agent_cred_filename("cifar10_resnet_agent_12.toml"), Some(12));
+        assert_eq!(parse_agent_cred_filename("not-a-cred.toml"), None);
+        assert_eq!(parse_agent_cred_filename("ml_agent_x.toml"), None);
+        assert_eq!(parse_agent_cred_filename("ml_agent_1.txt"), None);
     }
 
     #[test]
@@ -336,8 +350,8 @@ mod tests {
                 domain: "ml".to_string(),
                 created_at: "2025-01-01T00:00:00Z".to_string(),
             };
-            save_agent_cred("h", 1, &cred).unwrap();
-            save_agent_cred("h", 2, &cred).unwrap();
+            save_agent_cred_for_domain("h", "ml", 1, &cred).unwrap();
+            save_agent_cred_for_domain("h", "ml", 2, &cred).unwrap();
             let deleted = delete_host_data("h").unwrap();
             assert_eq!(deleted, 2);
             assert!(load_all_agents().unwrap().is_empty());

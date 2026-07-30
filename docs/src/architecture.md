@@ -53,7 +53,7 @@
 6. Atom ID is sent to the embedding worker via `mpsc::channel`.
 7. Response is returned immediately (before embedding is ready).
 8. Background: `embedding_queue.rs` dequeues the atom ID, generates the 640-dim hybrid embedding, updates `atoms.embedding` in Postgres, then runs `update_pheromone_neighbourhood`:
-   - Finds all atoms within `neighbourhood_radius` (cosine distance) **in the same project**.
+   - Finds all atoms within the calibrated neighbourhood radius (cosine distance) **in the same project**, using that project's own calibration.
    - Updates `ph_novelty` for the new atom and all neighbours.
    - If new atom is a `finding`: boosts `ph_attraction` on neighbours that it improves upon.
    - If new atom is a `negative_result`: propagates `ph_repulsion` to neighbours.
@@ -147,7 +147,9 @@ src/
 
 **Project-scoped pheromone.** Neighbourhood queries (`find_neighbours`), survey scoring (`fetch_scored_atoms`), and graph edge retrieval all filter by `project_id`. Two projects using the same domain string cannot contaminate each other's pheromone landscape.
 
-**Neighbourhood radius calibration.** The cosine distance threshold for neighbourhood detection (`neighbourhood_radius`) is domain-sensitive. Default is 0.75, calibrated on MNIST hyperparameter search data. For a new domain, query the minimum pairwise cosine distance after publishing ~20 atoms and set the radius ~15% above that minimum.
+**Neighbourhood radius calibration.** The cosine-distance cutoff is measured from the corpus, not configured. `embedding/calibration.rs` samples atoms, measures the distance to each one's `target_neighbours`-th nearest neighbour via an index-ordered kNN probe, and takes the median — the k-dist heuristic used to choose DBSCAN's `eps`. `workers/calibration.rs` refreshes it at startup and every `radius.recalibrate_interval_minutes`; reads are served from an in-memory cache so the hot path never waits on a query. Calibration is per project, clamped to `[radius.min, radius.max]`, and falls back to `radius.bootstrap` below `radius.min_atoms`.
+
+This replaced three hand-tuned constants (`hub.neighbourhood_radius`, `pheromone.novelty_radius`, `pheromone.exploration_density_radius`, all 0.75). An absolute distance cannot transfer between corpora — it depends on the embedding dimension, the configured encoder, the semantic/structured split, and corpus density — and setting it too tight empties every neighbourhood, which zeroes all pheromone propagation. Expressing the intent as a neighbour *count* and deriving the distance removes the failure mode.
 
 **Activity-based decay.** Pheromone attraction decays by atoms published in the same domain (`decay_half_life_atoms = 50`), not by wall-clock time. A domain with 10 publications/hour decays 10× faster than one with 1/hour, which is the correct behaviour — signal freshness is relative to how much new information has arrived, not how many hours have passed.
 

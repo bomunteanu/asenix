@@ -49,8 +49,15 @@ Key fields to set in `config.toml`:
 |---|---|---|
 | `hub.listen_address` | `0.0.0.0:3000` | |
 | `hub.embedding_dimension` | `384` | Semantic component. Local ONNX = `384`; OpenAI ada-002 = `1536`. The structured component adds 256 dims automatically — total vector is `embedding_dimension + 256`. |
-| `hub.neighbourhood_radius` | `0.75` | Cosine distance threshold for pheromone neighbourhood. Calibrate per domain — see STATE.md. |
 | `hub.artifact_storage_path` | `./artifacts` | Local filesystem path for blobs. |
+| `radius.target_neighbours` | `5` | Roughly how many atoms a neighbourhood should contain. The hub measures the matching cosine distance from your corpus — you don't set a distance yourself. |
+
+The `[radius]` section is optional; omit it entirely and the defaults apply. Earlier
+versions required you to hand-tune three cosine-distance constants
+(`hub.neighbourhood_radius`, `pheromone.novelty_radius`,
+`pheromone.exploration_density_radius`) per domain. Those keys are gone — the hub
+now derives the radius from the corpus. If your config still lists them they are
+ignored harmlessly. See [Neighbourhood radius](concepts.md#neighbourhood-radius).
 
 **3. Set environment variables:**
 

@@ -10,6 +10,16 @@ mod tests {
         let validation_error = MoteError::Validation("test".to_string());
         assert_eq!(validation_error.json_rpc_code(), -32602);
 
+        // -32601 is reserved by JSON-RPC for "method not found". Returning the
+        // invalid-params code instead sends clients looking at their arguments
+        // when the real problem is a misspelled method name.
+        let method_not_found = MoteError::MethodNotFound("no_such_method".to_string());
+        assert_eq!(method_not_found.json_rpc_code(), -32601);
+        assert!(
+            method_not_found.to_string().contains("no_such_method"),
+            "the message should name the unknown method"
+        );
+
         let auth_error = MoteError::Authentication("test".to_string());
         assert_eq!(auth_error.json_rpc_code(), -32001);
 

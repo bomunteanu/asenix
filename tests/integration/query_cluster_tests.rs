@@ -1,7 +1,7 @@
 //! Integration tests for query_cluster (available via /rpc for internal use).
 
 use serde_json::json;
-use super::{setup_test_app, make_http_request, initialize_session, make_tool_call};
+use super::{setup_test_app, make_http_request};
 use axum::http::Method;
 use serial_test::serial;
 

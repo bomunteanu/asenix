@@ -17,4 +17,3 @@ pub use vector_queries::*;
 pub use claim_queries::*;
 pub use review_queries::*;
 pub use conflict_queries::*;
-pub use graph_queries::*;
