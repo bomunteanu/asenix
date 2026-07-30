@@ -32,6 +32,27 @@ mod storage;
 struct Args {
     #[arg(short, long, default_value = "config.toml")]
     config: PathBuf,
+
+    /// Start even though the semantic encoder is producing hash fallbacks
+    /// instead of real embeddings.
+    ///
+    /// Without a working semantic endpoint every atom is embedded as a hash of
+    /// its statement. Those vectors have the right dimension and normalise
+    /// correctly, so nothing errors — but cosine distance between them is
+    /// noise, which makes pheromone values, neighbourhoods and every emergence
+    /// metric derived from them measurements of a random field. The hub refuses
+    /// to start rather than spend a ten-hour sweep producing a chart of
+    /// nothing.
+    ///
+    /// Pass this only when you genuinely do not care about embedding quality —
+    /// a smoke test, a UI demo, a schema migration run.
+    #[arg(long, env = "ASENIX_ALLOW_DEGRADED_EMBEDDINGS")]
+    allow_degraded_embeddings: bool,
+
+    /// Skip the startup self-check that publishes three probe atoms and asserts
+    /// the embedding pipeline actually works end to end.
+    #[arg(long, env = "ASENIX_SKIP_STARTUP_SELF_CHECK")]
+    skip_startup_self_check: bool,
 }
 
 #[tokio::main]
@@ -76,21 +97,90 @@ async fn main() -> anyhow::Result<()> {
     let (embedding_tx, embedding_rx) = tokio::sync::mpsc::channel::<String>(1000);
     let cancel_token = tokio_util::sync::CancellationToken::new();
 
-    // Build HybridEncoder (semantic + structured)
-    let semantic_encoder = embedding::semantic::SemanticEncoder::new()?;
+    let state = state::AppState::new(pool, config.clone(), sse_broadcast_tx, storage, embedding_tx)
+        .await?;
+
+    // Build HybridEncoder (semantic + structured).
+    //
+    // Built after AppState so it can share the state's `embedding_health`
+    // handle: the encoder is about to be moved into the embedding worker and
+    // becomes unreachable, but /health, /metrics and the radius calibrator all
+    // need to know when it starts producing hash fallbacks.
+    // Defaults to the in-process ONNX model, so a hub with no configuration at
+    // all still produces real embeddings rather than statement hashes.
+    let semantic_encoder = embedding::provider::EmbeddingProvider::from_env().await?;
+    tracing::info!("Semantic encoder: {}", semantic_encoder.describe());
     let structured_encoder = embedding::structured::StructuredEncoder::new(
         Arc::new(crate::domain::condition::ConditionRegistry::new()),
         config.hub.structured_vector_reserved_dims,
         2,  // dims_per_numeric_key
         4,  // dims_per_categorical_key
     )?;
-    let hybrid_encoder = embedding::hybrid::HybridEncoder::new(semantic_encoder, structured_encoder)?;
+    let hybrid_encoder = embedding::hybrid::HybridEncoder::new(semantic_encoder, structured_encoder)?
+        .with_health(state.embedding_health.clone());
     let hybrid_dim = config.total_embedding_dimension();
     tracing::info!("HybridEncoder ready — {} dimensions (semantic {} + structured {})",
         hybrid_dim, config.hub.embedding_dimension, config.hub.structured_vector_reserved_dims);
 
-    let state = state::AppState::new(pool, config.clone(), sse_broadcast_tx, storage, embedding_tx)
+    // Refuse to run an experiment that cannot produce a valid result.
+    if state.embedding_health.is_degraded() {
+        let snapshot = state.embedding_health.snapshot();
+        let reason = snapshot.reason.unwrap_or_else(|| "unknown".to_string());
+        if args.allow_degraded_embeddings {
+            tracing::warn!(
+                "Starting with DEGRADED semantic embeddings ({}) because \
+                 --allow-degraded-embeddings was passed. Pheromone values, \
+                 neighbourhoods and all emergence metrics from this run are not \
+                 scientifically meaningful.",
+                reason
+            );
+        } else {
+            anyhow::bail!(
+                "Refusing to start: semantic embeddings are degraded ({reason}).\n\
+                 \n\
+                 Every atom would be embedded as a hash of its statement. Those \
+                 vectors normalise correctly and nothing would error, but cosine \
+                 distance between them is noise — so pheromone values, \
+                 neighbourhoods, novelty and every emergence metric would be \
+                 measuring a random field.\n\
+                 \n\
+                 Fix it by giving the hub a working semantic encoder:\n\
+                   unset EMBEDDING_PROVIDER                 # use the built-in \
+                 local ONNX model (no key, no network after first run)\n\
+                   export EMBEDDING_API_KEY=sk-...          # or an \
+                 OpenAI-compatible endpoint\n\
+                   export EMBEDDING_API_URL=http://...      # or a local \
+                 embedding server\n\
+                 \n\
+                 Or, if you do not care about embedding quality for this run \
+                 (smoke test, UI demo, migration), pass \
+                 --allow-degraded-embeddings."
+            );
+        }
+    }
+
+    // Prove the embedding pipeline works before agents start depending on it.
+    // Every failure it catches is otherwise silent and only shows up as a
+    // structureless plot at the end of a long run.
+    if args.skip_startup_self_check {
+        tracing::warn!("Skipping embedding pipeline self-check (--skip-startup-self-check)");
+    } else {
+        let radius = state
+            .radius_calibrator
+            .radius(&embedding::calibration::RadiusScope::Global)
+            .await;
+        embedding::self_check::run(
+            &state.pool,
+            &hybrid_encoder,
+            &state.embedding_health,
+            hybrid_dim,
+            radius,
+            // An operator who already accepted degraded embeddings should not
+            // then be blocked by the check that measures them.
+            !args.allow_degraded_embeddings,
+        )
         .await?;
+    }
 
     tracing::info!("rspc-style endpoint configured at /api/rspc");
 
@@ -196,6 +286,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/projects/:project_id/protocol", put(api::projects::set_protocol))
         .route("/projects/:project_id/requirements", put(api::projects::set_requirements))
         .route("/projects/:project_id/seed-bounty", put(api::projects::set_seed_bounty))
+        // Which ablation arm a project is in. Owner-only: an agent that could
+        // set its own arm could invalidate the experiment it is part of.
+        .route("/projects/:project_id/survey-mode", put(api::projects::set_survey_mode))
+        // Whether findings must attach the tree that produced them.
+        .route("/projects/:project_id/require-capsules", put(api::projects::set_require_capsules))
         .route("/projects/:project_id/files/:filename",
             put(api::projects::upload_file)
                 .delete(api::projects::delete_file))
@@ -217,6 +312,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/projects/:project_id/protocol", get(api::projects::get_protocol))
         .route("/projects/:project_id/requirements", get(api::projects::get_requirements))
         .route("/projects/:project_id/seed-bounty", get(api::projects::get_seed_bounty))
+        .route("/projects/:project_id/survey-mode", get(api::projects::get_survey_mode))
+        .route("/projects/:project_id/progress", get(api::projects::get_progress))
+        .route("/projects/:project_id/require-capsules", get(api::projects::get_require_capsules))
         .route("/projects/:project_id/files", get(api::projects::list_files))
         .route("/projects/:project_id/files/:filename", get(api::projects::get_file))
         // Agent-authenticated endpoints

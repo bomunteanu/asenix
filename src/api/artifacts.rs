@@ -375,19 +375,19 @@ pub async fn list_artifact_tree(
             }
         })?;
 
-    let manifest: Value = serde_json::from_slice(&data)
+    // Both manifest shapes are in the store — see capsule::parse_tree_manifest.
+    // This used to read a bare array only, so a tree created from an inline
+    // artifact payload was stored successfully and then 500'd on every listing.
+    let entries = crate::api::capsule::parse_tree_manifest(&data)
         .map_err(|e| {
-            tracing::error!("JSON parsing error: {}", e);
+            tracing::error!("Unreadable tree manifest {}: {}", hash, e);
             StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    let entries = manifest.as_array()
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
-        .iter()
-        .map(|entry| TreeEntry {
-            name: entry.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            hash: entry.get("hash").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            type_: entry.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        })?
+        .into_iter()
+        .map(|e| TreeEntry {
+            name: e.name,
+            hash: e.hash,
+            type_: e.entry_type,
         })
         .collect();
 

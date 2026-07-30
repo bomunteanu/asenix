@@ -313,3 +313,119 @@ pub async fn delete_file(
 
     Ok(Json(json!({ "status": "deleted", "filename": filename })))
 }
+
+// ── ablation arm ──────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SetSurveyModeRequest {
+    /// One of `pheromone`, `random`, `independent`.
+    pub survey_mode: String,
+}
+
+/// PUT /projects/:project_id/survey-mode
+///
+/// Owner-authenticated: which arm a project is in determines whether its
+/// results are a treatment or a control, so it must not be agent-settable.
+pub async fn set_survey_mode(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    Json(body): Json<SetSurveyModeRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mode: crate::domain::survey::SurveyMode = body
+        .survey_mode
+        .parse()
+        .map_err(|e: String| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+
+    queries::set_survey_mode(&state.pool, &project_id, mode)
+        .await
+        .map_err(err)?;
+
+    Ok(Json(json!({ "project_id": project_id, "survey_mode": mode.as_str() })))
+}
+
+/// GET /projects/:project_id/survey-mode
+pub async fn get_survey_mode(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mode = queries::get_survey_mode(&state.pool, &project_id)
+        .await
+        .map_err(err)?;
+    Ok(Json(json!({ "project_id": project_id, "survey_mode": mode.as_str() })))
+}
+
+#[derive(Deserialize)]
+pub struct ProgressQuery {
+    /// Objective to report the running maximum of, e.g. `accuracy`.
+    pub metric: Option<String>,
+}
+
+/// GET /projects/:project_id/progress?metric=accuracy
+///
+/// Public, like the other project read endpoints: the sweep runner polls this
+/// between episodes and should not need agent credentials to read a number it
+/// could compute from the export anyway.
+pub async fn get_progress(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<ProgressQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let metric = q.metric.unwrap_or_else(|| "accuracy".to_string());
+    let progress = queries::get_project_progress(&state.pool, &project_id, &metric)
+        .await
+        .map_err(err)?;
+    Ok(Json(serde_json::to_value(progress).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+pub struct SetRequireCapsulesRequest {
+    pub require_capsules: bool,
+}
+
+/// PUT /projects/:project_id/require-capsules
+///
+/// Owner-authenticated: this is a claim about the evidentiary standard of the
+/// whole project, not something an individual agent should be able to relax.
+pub async fn set_require_capsules(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    Json(body): Json<SetRequireCapsulesRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let affected = sqlx::query("UPDATE projects SET require_capsules = $2 WHERE project_id = $1")
+        .bind(&project_id)
+        .bind(body.require_capsules)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err(MoteError::Database(e)))?
+        .rows_affected();
+
+    if affected == 0 {
+        return Err(err(MoteError::NotFound(format!(
+            "project '{}' not found",
+            project_id
+        ))));
+    }
+
+    Ok(Json(
+        json!({ "project_id": project_id, "require_capsules": body.require_capsules }),
+    ))
+}
+
+/// GET /projects/:project_id/require-capsules
+pub async fn get_require_capsules(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let required: Option<bool> =
+        sqlx::query_scalar("SELECT require_capsules FROM projects WHERE project_id = $1")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| err(MoteError::Database(e)))?;
+
+    let required = required.ok_or_else(|| {
+        err(MoteError::NotFound(format!("project '{}' not found", project_id)))
+    })?;
+
+    Ok(Json(json!({ "project_id": project_id, "require_capsules": required })))
+}

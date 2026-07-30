@@ -1,0 +1,21 @@
+-- Let a project insist that every finding arrives with the artifact tree that
+-- produced it.
+--
+-- `atoms.artifact_tree_hash` has been in the schema since the beginning and
+-- was never validated or required, so in practice no atom carries a capsule
+-- and nothing downstream can assume one. That is what makes `core` weak: an
+-- atom reaches `core` on three replications, but a replication is one agent
+-- reading another agent's sentence and agreeing with it. Nothing in that chain
+-- re-runs a computation.
+--
+-- With this set, a `finding` must attach a tree that fully resolves in the
+-- artifact store before it will be accepted. Replication then has something
+-- mechanical to do, environment drift becomes a visible difference in
+-- conditions rather than an unexplained contradiction, and `core` means three
+-- agents agreed about a computation rather than about a claim.
+--
+-- Defaults to FALSE: turning it on retroactively would reject every publish
+-- from agents written against the old contract. Opt in per project — which is
+-- also the right granularity, since it is exactly the ablation-cell boundary.
+ALTER TABLE projects
+    ADD COLUMN IF NOT EXISTS require_capsules BOOLEAN NOT NULL DEFAULT FALSE;

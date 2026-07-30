@@ -519,3 +519,149 @@ async fn retracted_and_archived_atoms_are_excluded() {
         "retracted and archived atoms must drop out of the calibration corpus"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Degraded embeddings
+//
+// The k-dist statistic is only meaningful if the vectors it is computed over
+// carry semantic signal. When the semantic encoder falls back to hashing
+// statements they do not, and a radius derived from them is a number with no
+// referent. These tests pin the rule that such a radius is never reported as
+// `measured`.
+// ---------------------------------------------------------------------------
+
+use asenix::embedding::health::EmbeddingHealth;
+
+#[serial]
+#[tokio::test]
+async fn a_degraded_encoder_downgrades_a_measurable_corpus() {
+    let pool = setup_test_db().await;
+    insert_orthogonal_corpus(&pool, 30, None).await;
+
+    // Same corpus, same config, two calibrators — the only difference is
+    // whether the process knows its encoder fell back.
+    let clean = RadiusCalibrator::new(config(|c| c.min_atoms = 10))
+        .measure(&pool, &RadiusScope::Global)
+        .await
+        .unwrap();
+    assert_eq!(clean.source, RadiusSource::Measured);
+
+    let health = EmbeddingHealth::new();
+    health.mark_unconfigured("no endpoint");
+    let degraded = RadiusCalibrator::new(config(|c| c.min_atoms = 10))
+        .with_health(health)
+        .measure(&pool, &RadiusScope::Global)
+        .await
+        .unwrap();
+
+    assert_eq!(degraded.source, RadiusSource::Degraded);
+    assert!(!degraded.source.is_trustworthy());
+    // The radius itself is still served, so nothing downstream divides by zero.
+    assert_eq!(degraded.radius, clean.radius);
+}
+
+#[serial]
+#[tokio::test]
+async fn poisoned_atoms_downgrade_even_a_healthy_process() {
+    // A restart clears the in-memory flag but not the corrupted vectors. The
+    // corpus has to carry the evidence, or a bounce launders the degradation.
+    let pool = setup_test_db().await;
+    insert_orthogonal_corpus(&pool, 30, None).await;
+    sqlx::query("UPDATE atoms SET embedding_degraded = true WHERE atom_id = 'orth-0'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Fresh calibrator, health never marked — exactly the post-restart state.
+    let calibrated = RadiusCalibrator::new(config(|c| c.min_atoms = 10))
+        .measure(&pool, &RadiusScope::Global)
+        .await
+        .unwrap();
+
+    assert_eq!(calibrated.source, RadiusSource::Degraded);
+    assert_eq!(calibrated.degraded_atoms, 1);
+}
+
+#[serial]
+#[tokio::test]
+async fn degraded_atoms_are_excluded_from_the_measurement() {
+    let pool = setup_test_db().await;
+    insert_orthogonal_corpus(&pool, 30, None).await;
+
+    let before = RadiusCalibrator::new(config(|c| c.min_atoms = 10))
+        .measure(&pool, &RadiusScope::Global)
+        .await
+        .unwrap()
+        .corpus_size;
+
+    sqlx::query("UPDATE atoms SET embedding_degraded = true WHERE atom_id IN ('orth-0', 'orth-1')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let after = RadiusCalibrator::new(config(|c| c.min_atoms = 10))
+        .measure(&pool, &RadiusScope::Global)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        after.corpus_size,
+        before - 2,
+        "hash-fallback atoms must not contribute to the k-dist sample"
+    );
+    assert_eq!(after.degraded_atoms, 2);
+}
+
+#[serial]
+#[tokio::test]
+async fn a_wholly_degraded_corpus_reports_degraded_not_bootstrap() {
+    // The failure mode this guards: every atom is poisoned, so the clean corpus
+    // is empty, and the honest-looking answer is "too few atoms to calibrate".
+    // That reads as a cold-start problem and hides a data-integrity one.
+    let pool = setup_test_db().await;
+    insert_orthogonal_corpus(&pool, 30, None).await;
+    sqlx::query("UPDATE atoms SET embedding_degraded = true")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let calibrated = RadiusCalibrator::new(config(|c| {
+        c.min_atoms = 10;
+        c.bootstrap = 0.42;
+    }))
+    .measure(&pool, &RadiusScope::Global)
+    .await
+    .unwrap();
+
+    assert_eq!(calibrated.source, RadiusSource::Degraded);
+    assert_eq!(calibrated.corpus_size, 0);
+    assert_eq!(calibrated.degraded_atoms, 30);
+    assert_eq!(calibrated.radius, 0.42, "still serves a usable radius");
+}
+
+#[serial]
+#[tokio::test]
+async fn fixed_radius_is_unaffected_by_degradation() {
+    // Pinning the radius is an explicit operator decision that does not depend
+    // on corpus geometry, so degradation has nothing to invalidate.
+    let pool = setup_test_db().await;
+    insert_orthogonal_corpus(&pool, 30, None).await;
+    sqlx::query("UPDATE atoms SET embedding_degraded = true")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let health = EmbeddingHealth::new();
+    health.mark_unconfigured("no endpoint");
+    let calibrated = RadiusCalibrator::new(config(|c| {
+        c.auto = false;
+        c.fixed = 0.6;
+    }))
+    .with_health(health)
+    .measure(&pool, &RadiusScope::Global)
+    .await
+    .unwrap();
+
+    assert_eq!(calibrated.source, RadiusSource::Fixed);
+    assert_eq!(calibrated.radius, 0.6);
+}

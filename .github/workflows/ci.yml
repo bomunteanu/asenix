@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match tests/integration/mod.rs::test_database_url() and
+  # docker-compose.test.yml, or the suite connects to a database nobody migrated.
+  DATABASE_URL: postgres://asenix:asenix_password@localhost:5432/asenix_test
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: asenix_test
+          POSTGRES_USER: asenix
+          POSTGRES_PASSWORD: asenix_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U asenix -d asenix_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # docker-compose.test.yml applies these via /docker-entrypoint-initdb.d.
+      # A service container has no volume mount, so apply them by hand — in
+      # filename order, which is what initdb would have done.
+      - name: Apply migrations
+        run: |
+          for f in migrations/*.sql; do
+            echo "== $f"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Build (all targets)
+        run: cargo build --all-targets --locked
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+        continue-on-error: true
+
+      - name: Unit tests (lib)
+        run: cargo test --locked --lib
+
+      - name: Unit tests (suite)
+        run: cargo test --locked --test unit
+
+      # Every integration test truncates the shared database on entry, so they
+      # cannot run concurrently with each other.
+      - name: Integration tests (Postgres + pgvector)
+        run: cargo test --locked --test integration -- --test-threads=1

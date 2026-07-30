@@ -5,5 +5,7 @@ pub mod edge;
 pub mod lifecycle;
 pub mod pheromone;
 pub mod project;
+pub mod surrogate;
+pub mod survey;
 pub mod synthesis;
 pub mod trust;

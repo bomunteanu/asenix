@@ -51,6 +51,7 @@
 //!   to the global corpus when a project is too small to sample.
 
 use crate::config::RadiusConfig;
+use crate::embedding::health::EmbeddingHealth;
 use crate::error::Result;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
@@ -65,10 +66,14 @@ pub struct CalibratedRadius {
     pub radius: f64,
     /// How the value was arrived at.
     pub source: RadiusSource,
-    /// Atoms with usable embeddings in the calibration scope.
+    /// Atoms with *trustworthy* embeddings in the calibration scope. Excludes
+    /// hash-fallback rows, which are counted separately in `degraded_atoms`.
     pub corpus_size: i64,
     /// Atoms actually sampled (0 when not measured).
     pub sampled: i64,
+    /// Atoms in scope whose embedding used the hash fallback. Non-zero means the
+    /// corpus is contaminated and `source` is [`RadiusSource::Degraded`].
+    pub degraded_atoms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +86,14 @@ pub enum RadiusSource {
     Fixed,
     /// Measured value fell outside `[min, max]` and was clamped.
     Clamped,
+    /// Semantic embeddings are degraded, so no number derived from this corpus
+    /// means anything. See [`crate::embedding::health`].
+    ///
+    /// A k-dist measurement over hash vectors is a measurement of a random
+    /// field: it returns a plausible distance with no relationship to semantic
+    /// similarity. Reporting that as `measured` is the exact failure this
+    /// variant exists to make impossible.
+    Degraded,
 }
 
 impl RadiusSource {
@@ -90,7 +103,13 @@ impl RadiusSource {
             RadiusSource::Bootstrap => "bootstrap",
             RadiusSource::Fixed => "fixed",
             RadiusSource::Clamped => "clamped",
+            RadiusSource::Degraded => "degraded",
         }
+    }
+
+    /// Whether the radius can be trusted as a property of the corpus.
+    pub fn is_trustworthy(&self) -> bool {
+        matches!(self, RadiusSource::Measured | RadiusSource::Fixed)
     }
 }
 
@@ -129,6 +148,9 @@ impl RadiusScope {
 pub struct RadiusCalibrator {
     config: RadiusConfig,
     cache: Arc<RwLock<HashMap<RadiusScope, CalibratedRadius>>>,
+    /// Shared with the encoder. When this says the semantic half has fallen back
+    /// to statement hashes, no calibration over this corpus is reportable.
+    health: EmbeddingHealth,
 }
 
 impl RadiusCalibrator {
@@ -136,7 +158,15 @@ impl RadiusCalibrator {
         Self {
             config,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            health: EmbeddingHealth::new(),
         }
+    }
+
+    /// Observe the process-wide encoder health, so a degraded encoder
+    /// downgrades every calibration this calibrator reports.
+    pub fn with_health(mut self, health: EmbeddingHealth) -> Self {
+        self.health = health;
+        self
     }
 
     pub fn config(&self) -> &RadiusConfig {
@@ -217,18 +247,35 @@ impl RadiusCalibrator {
                 source: RadiusSource::Fixed,
                 corpus_size: 0,
                 sampled: 0,
+                degraded_atoms: 0,
             });
         }
 
         let project = scope.project_filter();
+        // Both counts exclude/include on `embedding_degraded`: the k-dist
+        // statistic is computed over clean atoms only, because a quantile taken
+        // over hash vectors describes a random field rather than the corpus.
         let corpus_size = count_embedded_atoms(pool, project).await?;
+        let degraded_atoms = count_degraded_atoms(pool, project).await?;
+
+        // Two independent ways the corpus can be untrustworthy, and either is
+        // disqualifying:
+        //
+        //   * the encoder degraded in *this* process (sticky, in memory), or
+        //   * poisoned atoms are sitting in the database from an earlier run.
+        //
+        // The second is why this check is not just `health.is_degraded()`: a
+        // restart clears the in-memory flag but not the corrupted vectors, and
+        // a hub that forgets its corpus is poisoned across a restart is exactly
+        // as misleading as one that never noticed.
+        let untrustworthy = self.health.is_degraded() || degraded_atoms > 0;
 
         // k-th nearest neighbour needs at least k+1 atoms to exist at all, and a
         // handful of atoms produce a meaningless distribution regardless.
         let needed = self.config.min_atoms.max(self.config.target_neighbours + 1);
         if corpus_size < needed as i64 {
             debug!(
-                "Corpus for {} has {} embedded atom(s), need {} to calibrate — using bootstrap {:.4}",
+                "Corpus for {} has {} clean embedded atom(s), need {} to calibrate — using bootstrap {:.4}",
                 scope.label(),
                 corpus_size,
                 needed,
@@ -236,9 +283,14 @@ impl RadiusCalibrator {
             );
             return Ok(CalibratedRadius {
                 radius: self.config.bootstrap,
-                source: RadiusSource::Bootstrap,
+                source: if untrustworthy {
+                    RadiusSource::Degraded
+                } else {
+                    RadiusSource::Bootstrap
+                },
                 corpus_size,
                 sampled: 0,
+                degraded_atoms,
             });
         }
 
@@ -254,14 +306,25 @@ impl RadiusCalibrator {
         let Some((raw, sampled)) = measured else {
             return Ok(CalibratedRadius {
                 radius: self.config.bootstrap,
-                source: RadiusSource::Bootstrap,
+                source: if untrustworthy {
+                    RadiusSource::Degraded
+                } else {
+                    RadiusSource::Bootstrap
+                },
                 corpus_size,
                 sampled: 0,
+                degraded_atoms,
             });
         };
 
         let clamped = raw.clamp(self.config.min, self.config.max);
-        let source = if (clamped - raw).abs() > f64::EPSILON {
+        // Degradation outranks clamping: a clamped-but-clean radius is a usable
+        // number that hit a guard rail, whereas a degraded one is not a
+        // measurement at all. Reporting `clamped` here would imply the value
+        // came from the corpus's real geometry.
+        let source = if untrustworthy {
+            RadiusSource::Degraded
+        } else if (clamped - raw).abs() > f64::EPSILON {
             RadiusSource::Clamped
         } else {
             RadiusSource::Measured
@@ -272,6 +335,7 @@ impl RadiusCalibrator {
             source,
             corpus_size,
             sampled,
+            degraded_atoms,
         })
     }
 
@@ -296,12 +360,35 @@ impl RadiusCalibrator {
     }
 }
 
-/// Atoms that could participate in a neighbourhood query.
+/// Atoms that can be trusted to describe the corpus's real geometry.
+///
+/// Note this is deliberately *narrower* than the set of atoms that participate
+/// in a neighbourhood query. Degraded atoms are still returned as neighbours —
+/// they were published, they exist, and silently hiding them from agents would
+/// be its own kind of lie. But they must not contribute to a statistic that
+/// claims to describe semantic distance, so calibration skips them.
 async fn count_embedded_atoms(pool: &PgPool, project_id: Option<&str>) -> Result<i64> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM atoms
          WHERE embedding IS NOT NULL
            AND embedding_status = 'ready'
+           AND NOT embedding_degraded
+           AND NOT retracted AND NOT archived
+           AND ($1::text IS NULL OR project_id = $1)",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+/// Atoms in scope that were embedded with the hash fallback.
+async fn count_degraded_atoms(pool: &PgPool, project_id: Option<&str>) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM atoms
+         WHERE embedding IS NOT NULL
+           AND embedding_status = 'ready'
+           AND embedding_degraded
            AND NOT retracted AND NOT archived
            AND ($1::text IS NULL OR project_id = $1)",
     )
@@ -319,6 +406,9 @@ async fn projects_with_embeddings(pool: &PgPool) -> Result<Vec<String>> {
            AND embedding IS NOT NULL
            AND embedding_status = 'ready'
            AND NOT retracted AND NOT archived",
+        // Deliberately *not* filtered on embedding_degraded: a project whose
+        // atoms are all degraded still needs a calibration record, so that
+        // /health can report it as degraded rather than omitting it entirely.
     )
     .fetch_all(pool)
     .await?;
@@ -347,6 +437,7 @@ async fn kth_neighbour_distance_quantile(
              SELECT atom_id, embedding FROM atoms
              WHERE embedding IS NOT NULL
                AND embedding_status = 'ready'
+               AND NOT embedding_degraded
                AND NOT retracted AND NOT archived
                AND ($1::text IS NULL OR project_id = $1)
              ORDER BY random()
@@ -359,6 +450,7 @@ async fn kth_neighbour_distance_quantile(
                  WHERE a.atom_id <> s.atom_id
                    AND a.embedding IS NOT NULL
                    AND a.embedding_status = 'ready'
+                   AND NOT a.embedding_degraded
                    AND NOT a.retracted AND NOT a.archived
                    AND ($1::text IS NULL OR a.project_id = $1)
                  ORDER BY a.embedding <=> s.embedding

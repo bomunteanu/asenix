@@ -39,6 +39,12 @@ Thumbs.db
 .env.local
 .env.production
 
+# Sweep output — episodes.jsonl, logs and figures are run artefacts
+results/
+
+# Content-addressed blobs written by the artifact/capsule tests
+test_artifacts/[0-9a-f][0-9a-f]/
+
 # Documentation archive
 agent-docs/
 

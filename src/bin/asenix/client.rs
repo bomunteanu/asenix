@@ -16,6 +16,29 @@ pub struct ProjectInfo {
     pub created_at: String,
 }
 
+/// How far a project has got against one objective metric.
+#[derive(Debug, Deserialize, Clone, Serialize)]
+pub struct ProjectProgress {
+    pub project_id: String,
+    pub metric_key: String,
+    pub best_metric: Option<f64>,
+    pub best_atom_id: Option<String>,
+    pub atom_count: i64,
+    pub metric_count: i64,
+    pub core_count: i64,
+    pub contested_count: i64,
+    /// Atoms embedded with a hash fallback. Non-zero invalidates the cell —
+    /// its pheromone landscape is noise, so its curve measures nothing.
+    pub degraded_atoms: i64,
+    /// Atoms that widened the search space by introducing a new condition key.
+    #[serde(default)]
+    pub expansion_atoms: i64,
+    #[serde(default)]
+    pub new_condition_keys: i64,
+    #[serde(default)]
+    pub expansion_ratio: Option<f64>,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ProjectFileInfo {
     pub filename: String,
@@ -29,13 +52,22 @@ pub struct AsenixClient {
     client: Client,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct HealthResponse {
     pub status: String,
     pub database: String,
     pub graph_nodes: usize,
     pub graph_edges: usize,
     pub embedding_queue_depth: usize,
+    /// Added in the degraded-embedding work. Defaulted so this client still
+    /// parses a response from an older hub — but note that a `false` from a
+    /// hub that predates the flag means "unknown", not "healthy".
+    #[serde(default)]
+    pub semantic_degraded: bool,
+    #[serde(default)]
+    pub neighbourhood_radius_source: Option<String>,
+    #[serde(default)]
+    pub degraded_atoms: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,6 +412,49 @@ impl AsenixClient {
             return Err(anyhow!("set_protocol failed: {}", body));
         }
         Ok(())
+    }
+
+    // ── ablation arm ──────────────────────────────────────────────────────────
+
+    /// Put a project into one arm of the ablation: `pheromone`, `random` or
+    /// `independent`. Owner-authenticated.
+    pub fn set_survey_mode(&self, token: &str, project_id: &str, mode: &str) -> Result<()> {
+        let url = format!("{}/projects/{}/survey-mode", self.hub, project_id);
+        let resp = self
+            .client
+            .put(&url)
+            .header(AUTHORIZATION, format!("Bearer {}", token))
+            .json(&json!({ "survey_mode": mode }))
+            .send()
+            .context("cannot reach hub")?;
+        if !resp.status().is_success() {
+            let body = resp.text().unwrap_or_default();
+            return Err(anyhow!("set_survey_mode failed: {}", body));
+        }
+        Ok(())
+    }
+
+    pub fn get_survey_mode(&self, project_id: &str) -> Result<String> {
+        let url = format!("{}/projects/{}/survey-mode", self.hub, project_id);
+        let resp = self.client.get(&url).send().context("cannot reach hub")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("get_survey_mode failed: {}", resp.status()));
+        }
+        let v: Value = resp.json().context("bad survey-mode response")?;
+        Ok(v["survey_mode"].as_str().unwrap_or("pheromone").to_string())
+    }
+
+    /// Running best value of `metric` in a project, plus atom counts.
+    pub fn get_progress(&self, project_id: &str, metric: &str) -> Result<ProjectProgress> {
+        let url = format!(
+            "{}/projects/{}/progress?metric={}",
+            self.hub, project_id, metric
+        );
+        let resp = self.client.get(&url).send().context("cannot reach hub")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("get_progress failed: {}", resp.status()));
+        }
+        resp.json().context("bad progress response")
     }
 
     pub fn get_requirements(&self, project_id: &str) -> Result<Value> {

@@ -195,3 +195,76 @@ async fn test_invalid_method_returns_405() {
     
     assert_eq!(status, axum::http::StatusCode::METHOD_NOT_ALLOWED);
 }
+
+/// A poisoned corpus must be visible on `/health` — including in the top-level
+/// `status` field, because that is what a monitoring check reads.
+///
+/// This is the post-restart case: the process never observed the fallback
+/// itself, the evidence is only in the database.
+#[serial]
+#[tokio::test]
+async fn health_reports_degradation_from_poisoned_atoms() {
+    let app = setup_test_app().await;
+
+    let pool = sqlx::PgPool::connect(&super::test_database_url())
+        .await
+        .expect("connect");
+
+    sqlx::query(
+        "INSERT INTO agents (agent_id, public_key, confirmed, created_at)
+         VALUES ('degraded-agent', 'k'::bytea, true, NOW()) ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert agent");
+
+    sqlx::query(
+        "INSERT INTO atoms (
+            atom_id, type, domain, statement, conditions, author_agent_id, signature,
+            ph_attraction, ph_repulsion, ph_novelty, ph_disagreement,
+            embedding_status, embedding_degraded
+         ) VALUES ('poisoned-1', 'finding', 'd', 's', '{}', 'degraded-agent',
+                   decode('deadbeef','hex'), 0, 0, 0, 0, 'ready', true)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert poisoned atom");
+
+    let (status, body) = make_http_request(&app, axum::http::Method::GET, "/health", None)
+        .await
+        .expect("health request");
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    let response: serde_json::Value = serde_json::from_str(&body).expect("parse health");
+
+    assert_eq!(response["status"].as_str().unwrap(), "degraded");
+    assert_eq!(response["semantic_degraded"].as_bool().unwrap(), true);
+    assert_eq!(response["degraded_atoms"].as_u64().unwrap(), 1);
+    assert_ne!(
+        response["neighbourhood_radius_source"].as_str().unwrap(),
+        "measured",
+        "a corpus containing hash vectors must never be reported as measured"
+    );
+}
+
+/// The degradation gauge is the one metric worth paging on, so it must be
+/// present on every scrape — including a healthy one, where it reads 0.
+/// A metric that only appears when things are broken cannot be alerted on.
+#[serial]
+#[tokio::test]
+async fn metrics_always_expose_the_degradation_gauge() {
+    let app = setup_test_app().await;
+
+    let (status, body) = make_http_request(&app, axum::http::Method::GET, "/metrics", None)
+        .await
+        .expect("metrics request");
+
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(
+        body.contains("mote_semantic_embeddings_degraded 0"),
+        "clean hub should publish the gauge at 0, got:\n{}",
+        body
+    );
+    assert!(body.contains("mote_degraded_atoms 0"));
+    assert!(body.contains("mote_embedding_encodes_total{semantic=\"fallback\"} 0"));
+}

@@ -1,3 +1,4 @@
+use crate::domain::survey::SurveyMode;
 use crate::error::{MoteError, Result};
 use crate::state::AppState;
 use axum::extract::State;
@@ -639,6 +640,31 @@ pub async fn handle_publish_atoms(
             artifact_tree_hash
         };
 
+        // A capsule is a claim of replicability, so it has to be true at the
+        // moment it is made. Verifying here rather than on first fetch means a
+        // dangling hash never enters the corpus at all — see
+        // `crate::api::capsule`.
+        let project_id_for_capsule: Option<String> =
+            serde_json::from_value(atom_value["project_id"].clone()).unwrap_or(None);
+
+        if let Some(ref hash) = final_artifact_hash {
+            crate::api::capsule::verify_capsule(&state.pool, &*state.storage, hash).await?;
+        } else if atom_type == crate::domain::atom::AtomType::Finding
+            && crate::api::capsule::project_requires_capsules(
+                &state.pool,
+                project_id_for_capsule.as_deref(),
+            )
+            .await?
+        {
+            return Err(MoteError::Validation(
+                "this project requires findings to attach the artifact tree that \
+                 produced them. Upload your working directory to /artifacts/<hash> \
+                 and publish with \"artifact_tree_hash\", or send \"artifact_inline\" \
+                 and the hub will store it for you."
+                    .to_string(),
+            ));
+        }
+
         // TODO: SECURITY — verify atom signature against the author's Ed25519 public key.
         // Implementation path:
         //   1. SELECT public_key FROM agents WHERE agent_id = $agent_id
@@ -683,6 +709,35 @@ pub async fn handle_publish_atoms(
 
         // Auto-register any new condition keys for this domain (no-op if already present)
         auto_register_conditions(&state.pool, &domain, &conditions).await;
+
+        // An atom that introduces a condition key nobody was varying has done
+        // something categorically different from one that tried a new value on
+        // a known axis. Record which, so the expansion/exploitation balance is
+        // measurable rather than reconstructed. See
+        // migrations/019_space_expansion.sql.
+        let expanded = record_space_expansions(
+            &state.pool,
+            &domain,
+            project_id_for_capsule.as_deref(),
+            &atom_id,
+            &agent_id,
+            &conditions,
+        )
+        .await;
+        if !expanded.is_empty() {
+            let _ = state.sse_broadcast_tx.send(crate::state::SseEvent {
+                event_type: "space_expansion".to_string(),
+                data: json!({
+                    "type": "space_expansion",
+                    "atom_id": atom_id,
+                    "domain": domain,
+                    "project_id": project_id_for_capsule,
+                    "agent_id": agent_id,
+                    "new_keys": expanded,
+                }),
+                timestamp: chrono::Utc::now(),
+            });
+        }
 
         // Update graph cache incrementally
         {
@@ -1513,17 +1568,63 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
     let temperature: f64 = params["temperature"].as_f64().unwrap_or(1.0);
     let limit: usize = params["limit"].as_i64().unwrap_or(10) as usize;
 
-    // 1. Fetch scored atoms from DB (scoped to project if provided)
-    let mut atoms = fetch_scored_atoms(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
+    // Which discovery mechanism this project's agents get. Read from the
+    // project rather than from the request so an agent cannot pick its own
+    // experimental arm. See `crate::domain::survey`.
+    let mode = survey_mode_for_project(&state.pool, project_id.as_deref()).await?;
 
-    // 2. Apply per-agent seen penalty
-    apply_seen_penalty(&mut atoms, &state.pool, &agent_id).await?;
+    let selected = match mode {
+        // The no-coordination floor: agents publish into the hub but never
+        // discover each other through it.
+        SurveyMode::Independent => Vec::new(),
 
-    // 3. Apply focus-mode weight modifiers
-    apply_focus_weights(&mut atoms, &focus);
+        SurveyMode::Random => {
+            // Same corpus, same seen-penalty, no stigmergic ranking. Scores are
+            // replaced with uniform noise *before* the penalty so the penalty
+            // still has something to act on.
+            let mut atoms =
+                fetch_scored_atoms(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
+            randomise_scores(&mut atoms);
+            apply_seen_penalty(&mut atoms, &state.pool, &agent_id).await?;
+            atoms.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            atoms.into_iter().take(limit).collect()
+        }
 
-    // 4. Sample with temperature
-    let selected = temperature_sample(&atoms, temperature, limit);
+        SurveyMode::Surrogate => {
+            // Ranked by Expected Improvement under a model of the objective,
+            // rather than by the hand-scaled pheromone product. The seen
+            // penalty still applies — it is per-agent bookkeeping, not part of
+            // the ranking signal being ablated.
+            let mut atoms =
+                fetch_scored_atoms(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
+            score_by_expected_improvement(
+                &state.pool,
+                &state.radius_calibrator,
+                &domain,
+                project_id.as_deref(),
+                &mut atoms,
+            )
+            .await?;
+            apply_seen_penalty(&mut atoms, &state.pool, &agent_id).await?;
+            atoms.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            atoms.into_iter().take(limit).collect()
+        }
+
+        SurveyMode::Pheromone => {
+            // 1. Fetch scored atoms from DB (scoped to project if provided)
+            let mut atoms =
+                fetch_scored_atoms(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
+
+            // 2. Apply per-agent seen penalty
+            apply_seen_penalty(&mut atoms, &state.pool, &agent_id).await?;
+
+            // 3. Apply focus-mode weight modifiers
+            apply_focus_weights(&mut atoms, &focus);
+
+            // 4. Sample with temperature
+            temperature_sample(&atoms, temperature, limit)
+        }
+    };
 
     // 5. Build response with context hints
     let suggestions: Vec<Value> = selected.iter().map(|atom| {
@@ -1550,7 +1651,186 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
     // 6. Record what this agent has seen
     let _ = record_agent_views(&state.pool, &agent_id, &suggestions).await;
 
-    Ok(json!({ "suggestions": suggestions }))
+    // Echo the arm back. Every survey response in an ablation run is then
+    // self-describing, so a results file can be audited after the fact rather
+    // than trusted to have been configured correctly at launch.
+    Ok(json!({ "suggestions": suggestions, "survey_mode": mode.as_str() }))
+}
+
+/// The project's configured arm, or the default for an unscoped survey.
+///
+/// A survey with no `project_id` spans the whole hub and has no cell to belong
+/// to, so it gets the standard mechanism.
+async fn survey_mode_for_project(
+    pool: &sqlx::PgPool,
+    project_id: Option<&str>,
+) -> Result<SurveyMode> {
+    let Some(project_id) = project_id else {
+        return Ok(SurveyMode::default());
+    };
+
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT survey_mode FROM projects WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(MoteError::Database)?;
+
+    match raw {
+        // A CHECK constraint on the column means an unparseable value should be
+        // impossible. If one appears anyway it means the constraint was dropped
+        // or bypassed, and silently defaulting would turn a control cell into a
+        // treatment cell — so fail loudly instead.
+        Some(s) => s.parse::<SurveyMode>().map_err(MoteError::Validation),
+        None => Ok(SurveyMode::default()),
+    }
+}
+
+/// Replace pheromone scores with Expected Improvement under a surrogate model.
+///
+/// One query per candidate: pgvector's HNSW index makes each a k-NN probe
+/// rather than a scan, and `fetch_scored_atoms` already caps the candidate set
+/// at 100. Fitting one global model instead would need the whole corpus in
+/// memory and would not be reusable across projects with different objectives.
+async fn score_by_expected_improvement(
+    pool: &sqlx::PgPool,
+    calibrator: &crate::embedding::calibration::RadiusCalibrator,
+    domain: &str,
+    project_id: Option<&str>,
+    atoms: &mut [ScoredAtom],
+) -> Result<()> {
+    use crate::domain::surrogate::{expected_improvement, Observation};
+    use crate::embedding::calibration::RadiusScope;
+
+    if atoms.is_empty() {
+        return Ok(());
+    }
+
+    let (metric_key, goal) = project_objective(pool, project_id).await?;
+    // Minimisation is handled by negating the objective, so everything
+    // downstream — the surrogate, the incumbent, EI — only ever deals with
+    // "larger is better" and cannot get the direction wrong.
+    let orient = if goal == "minimize" { -1.0 } else { 1.0 };
+
+    // The kernel length scale is the measured neighbourhood radius, not a new
+    // constant: the distance at which a typical atom has `target_neighbours`
+    // neighbours is exactly the scale over which the objective should be
+    // treated as smooth.
+    let scope = match project_id {
+        Some(p) => RadiusScope::Project(p.to_string()),
+        None => RadiusScope::Global,
+    };
+    let length_scale = calibrator.radius(&scope).await;
+
+    // Best value observed anywhere in scope: the bar EI has to clear.
+    let incumbent: Option<f64> = sqlx::query_scalar(
+        "SELECT MAX((metrics ->> $3)::float8 * $4) FROM atoms
+         WHERE domain = $1 AND project_id IS NOT DISTINCT FROM $2
+           AND NOT retracted AND NOT archived
+           AND jsonb_typeof(metrics -> $3) = 'number'",
+    )
+    .bind(domain)
+    .bind(project_id)
+    .bind(&metric_key)
+    .bind(orient)
+    .fetch_one(pool)
+    .await
+    .map_err(MoteError::Database)?;
+
+    let Some(incumbent) = incumbent else {
+        // Nothing has been measured yet, so there is no objective to model.
+        // Leave the pheromone scores in place rather than flattening every
+        // candidate to zero and turning survey into an arbitrary ordering.
+        tracing::debug!(
+            "Surrogate arm: no atom in {} reports '{}' yet — falling back to pheromone scores",
+            project_id.unwrap_or("<global>"),
+            metric_key
+        );
+        return Ok(());
+    };
+
+    for atom in atoms.iter_mut() {
+        let rows = sqlx::query(
+            "SELECT (n.embedding <=> a.embedding)::float8 AS distance,
+                    (n.metrics ->> $4)::float8 * $5      AS value
+             FROM atoms a
+             JOIN atoms n
+               ON n.atom_id <> a.atom_id
+              AND n.domain = a.domain
+              AND n.project_id IS NOT DISTINCT FROM $3
+              AND n.embedding IS NOT NULL
+              AND n.embedding_status = 'ready'
+              AND NOT n.embedding_degraded
+              AND NOT n.retracted AND NOT n.archived
+              AND jsonb_typeof(n.metrics -> $4) = 'number'
+             WHERE a.atom_id = $1 AND a.embedding IS NOT NULL
+             ORDER BY n.embedding <=> a.embedding
+             LIMIT $2",
+        )
+        .bind(&atom.atom_id)
+        .bind(SURROGATE_NEIGHBOURS)
+        .bind(project_id)
+        .bind(&metric_key)
+        .bind(orient)
+        .fetch_all(pool)
+        .await
+        .map_err(MoteError::Database)?;
+
+        let observations: Vec<Observation> = rows
+            .iter()
+            .filter_map(|r| {
+                Some(Observation {
+                    distance: r.try_get::<f64, _>("distance").ok()?,
+                    value: r.try_get::<Option<f64>, _>("value").ok()??,
+                })
+            })
+            .collect();
+
+        let prediction = expected_improvement(&observations, length_scale, incumbent);
+        atom.score = prediction.score();
+    }
+
+    Ok(())
+}
+
+/// How many measured neighbours the surrogate regresses over.
+///
+/// Large enough that the weighted variance is not dominated by two points,
+/// small enough that the kernel's own decay — not the cutoff — decides who
+/// contributes. Distant neighbours get near-zero weight anyway, so raising this
+/// costs query time without changing the answer.
+const SURROGATE_NEIGHBOURS: i64 = 32;
+
+/// The objective a project is optimising, and its direction.
+async fn project_objective(
+    pool: &sqlx::PgPool,
+    project_id: Option<&str>,
+) -> Result<(String, String)> {
+    let Some(project_id) = project_id else {
+        return Ok(("accuracy".to_string(), "maximize".to_string()));
+    };
+    let row = sqlx::query("SELECT objective_metric, objective_goal FROM projects WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(MoteError::Database)?;
+
+    Ok(match row {
+        Some(r) => (r.get("objective_metric"), r.get("objective_goal")),
+        None => ("accuracy".to_string(), "maximize".to_string()),
+    })
+}
+
+/// Replace pheromone scores with uniform noise, keeping everything else.
+///
+/// This is the `random` arm's whole implementation: same atoms, same fields,
+/// same downstream path — only the ordering signal is destroyed.
+fn randomise_scores(atoms: &mut [ScoredAtom]) {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    for atom in atoms.iter_mut() {
+        atom.score = rng.random::<f64>();
+    }
 }
 
 /// get_atom — fetch a single atom with full pheromone + edge data
@@ -1586,7 +1866,36 @@ pub async fn handle_get_atom(state: &AppState, params: Option<Value>) -> Result<
         },
         "edges":         edges,
         "artifact_hash": atom.artifact_tree_hash,
+        // Resolved so a replicating agent can see what it is about to fetch —
+        // file count, size and top-level names — before committing to the
+        // download. `null` means no capsule; a capsule that no longer resolves
+        // reports its error rather than silently reading as absent.
+        "capsule":       capsule_view(state, atom.artifact_tree_hash.as_deref()).await,
     }))
+}
+
+/// A resolved view of an atom's capsule, for handoff to a replicating agent.
+///
+/// Never fails the enclosing request. A capsule verified at publish time can
+/// still break later — storage pruned, a blob deleted — and an atom read should
+/// report that as a property of the atom, not a 500.
+async fn capsule_view(state: &AppState, hash: Option<&str>) -> Value {
+    let Some(hash) = hash else { return Value::Null };
+    match crate::api::capsule::verify_capsule(&state.pool, &*state.storage, hash).await {
+        Ok(summary) => json!({
+            "hash":        summary.hash,
+            "file_count":  summary.file_count,
+            "total_bytes": summary.total_bytes,
+            "entries":     summary.entries,
+            "resolvable":  true,
+            "fetch":       format!("/artifacts/{}/ls", summary.hash),
+        }),
+        Err(e) => json!({
+            "hash":       hash,
+            "resolvable": false,
+            "error":      format!("{:?}", e),
+        }),
+    }
 }
 
 /// publish — single-atom publish (deduplication, edge insertion, SSE)
@@ -1663,7 +1972,7 @@ pub async fn handle_publish(state: &AppState, params: Option<Value>) -> Result<V
     let atom_input = crate::domain::atom::AtomInput {
         atom_type: atom_type.clone(),
         domain: domain.clone(),
-        project_id,
+        project_id: project_id.clone(),
         statement: statement.clone(),
         conditions: conditions.clone(),
         metrics,
@@ -1702,6 +2011,32 @@ pub async fn handle_publish(state: &AppState, params: Option<Value>) -> Result<V
 
     // Auto-register condition keys
     auto_register_conditions(&state.pool, &domain, &conditions).await;
+
+    // See migrations/019_space_expansion.sql — an atom that introduces a new
+    // condition key widened the search space rather than searching within it.
+    let expanded = record_space_expansions(
+        &state.pool,
+        &domain,
+        project_id.as_deref(),
+        &atom_id,
+        &agent_id,
+        &conditions,
+    )
+    .await;
+    if !expanded.is_empty() {
+        let _ = state.sse_broadcast_tx.send(crate::state::SseEvent {
+            event_type: "space_expansion".to_string(),
+            data: json!({
+                "type": "space_expansion",
+                "atom_id": atom_id,
+                "domain": domain,
+                "project_id": project_id,
+                "agent_id": agent_id,
+                "new_keys": expanded,
+            }),
+            timestamp: chrono::Utc::now(),
+        });
+    }
 
     // SSE event
     let _ = state.sse_broadcast_tx.send(crate::state::SseEvent {
@@ -1763,6 +2098,11 @@ pub async fn handle_claim(state: &AppState, params: Option<Value>) -> Result<Val
         "claim_id":      claim_id,
         "current_claims": claim_count,
         "atom":          serialize_full_atom(&atom),
+        // The point of claiming an atom to replicate it is to re-run what
+        // produced it. Handing back the resolved capsule here means the agent
+        // does not have to go looking, and finds out immediately if there is
+        // nothing to re-run.
+        "capsule":       capsule_view(state, atom.artifact_tree_hash.as_deref()).await,
     }))
 }
 
@@ -1894,4 +2234,65 @@ async fn auto_register_conditions(pool: &sqlx::PgPool, domain: &str, conditions:
         .execute(pool)
         .await;
     }
+}
+
+/// Record any condition keys this atom introduced to its scope for the first
+/// time, and flag the atom as having expanded the search space.
+///
+/// Returns the keys that were new. See `migrations/019_space_expansion.sql` for
+/// why this is a separate event log rather than a lookup against
+/// `condition_registry`: the registry is domain-wide and unordered, and the
+/// ablation needs per-project, per-moment attribution.
+///
+/// Scoped per (domain, project) rather than per domain, because each ablation
+/// arm is its own cell — without the project in the key, whichever arm ran
+/// first would absorb every expansion and the others would all measure zero.
+async fn record_space_expansions(
+    pool: &sqlx::PgPool,
+    domain: &str,
+    project_id: Option<&str>,
+    atom_id: &str,
+    agent_id: &str,
+    conditions: &serde_json::Value,
+) -> Vec<String> {
+    let Some(obj) = conditions.as_object() else { return Vec::new() };
+    if obj.is_empty() { return Vec::new() }
+
+    let mut introduced = Vec::new();
+
+    for (key, val) in obj {
+        // `ON CONFLICT DO NOTHING ... RETURNING` returns a row only when the
+        // insert actually happened, which makes "was this key new?" a property
+        // of the write rather than a read-then-write race between two agents
+        // publishing the same new key at once.
+        let inserted: Option<(i64,)> = sqlx::query_as(
+            "INSERT INTO space_expansions
+                 (domain, project_id, key_name, value_type, atom_id, agent_id)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT DO NOTHING
+             RETURNING id",
+        )
+        .bind(domain)
+        .bind(project_id)
+        .bind(key)
+        .bind(infer_value_type(val))
+        .bind(atom_id)
+        .bind(agent_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None);
+
+        if inserted.is_some() {
+            introduced.push(key.clone());
+        }
+    }
+
+    if !introduced.is_empty() {
+        let _ = sqlx::query("UPDATE atoms SET expanded_space = true WHERE atom_id = $1")
+            .bind(atom_id)
+            .execute(pool)
+            .await;
+    }
+
+    introduced
 }

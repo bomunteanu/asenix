@@ -2,11 +2,13 @@ mod client;
 mod config;
 mod display;
 mod domain;
+mod sweep;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use std::io::IsTerminal;
+use std::path::PathBuf;
 
 // ─── CLI Definition ─────────────────────────────────────────────────────────
 
@@ -81,6 +83,55 @@ enum Commands {
     Project {
         #[command(subcommand)]
         subcommand: ProjectCommands,
+    },
+
+    /// Run the coordination ablation: the same agents under pheromone-ranked,
+    /// randomly-ranked and no discovery, measured against spend.
+    ///
+    /// Each (arm, seed) pair gets its own project cloned from --template, so
+    /// the arms never share a corpus. Results land as JSONL, one row per
+    /// episode, ready to plot as best-metric against cumulative spend.
+    Sweep {
+        #[arg(long, env = "ASENIX_HUB", default_value = "http://localhost:3000")]
+        hub: String,
+
+        /// Project to clone protocol, requirements, files and seed bounty from.
+        /// Every cell presents agents with an identical task.
+        #[arg(long)]
+        template: String,
+
+        /// Comma-separated arms to run.
+        #[arg(long, default_value = "pheromone,independent,random")]
+        arms: String,
+
+        /// USD ceiling per (arm, seed) cell. Episodes run until it is reached.
+        #[arg(long, default_value_t = 5.0)]
+        budget: f64,
+
+        /// Independent repetitions of each arm.
+        #[arg(long, default_value_t = 5)]
+        seeds: usize,
+
+        /// Agents launched concurrently per episode.
+        #[arg(long, default_value_t = 1)]
+        agents: usize,
+
+        /// Hard ceiling on episodes per cell, so a cell of cheap no-op agents
+        /// cannot spin forever inside its budget.
+        #[arg(long, default_value_t = 50)]
+        max_episodes: usize,
+
+        /// Metric key in atom `metrics` to track the running maximum of.
+        #[arg(long, default_value = "accuracy")]
+        metric: String,
+
+        /// Output directory. Defaults to results/sweep-<template>-<timestamp>/.
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Validate the configuration and list the cells without launching.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -326,6 +377,21 @@ fn run() -> Result<()> {
         Commands::Login { hub } => cmd_login(&hub),
         Commands::Logs { n } => cmd_logs(n),
         Commands::Reset { hub } => cmd_reset(&hub),
+        Commands::Sweep {
+            hub,
+            template,
+            arms,
+            budget,
+            seeds,
+            agents,
+            max_episodes,
+            metric,
+            out,
+            dry_run,
+        } => sweep::cmd_sweep(
+            &hub, &template, &arms, budget, seeds, agents, max_episodes, &metric, out, dry_run,
+        ),
+
         Commands::Project { subcommand } => match subcommand {
             ProjectCommands::Create { hub, name, slug, description } => {
                 cmd_project_create(&hub, &name, &slug, description.as_deref())
