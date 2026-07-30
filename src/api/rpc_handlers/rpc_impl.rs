@@ -127,7 +127,7 @@ pub async fn handle_mcp(
         "get_suggestions"       => handle_get_suggestions(&state, request.params).await,
         "get_field_map"         => handle_get_field_map(&state, request.params).await,
         "get_graph_edges"       => handle_get_graph_edges(&state, request.params).await,
-        _ => Err(MoteError::Validation(format!("Method not found: {}", request.method))),
+        _ => Err(MoteError::MethodNotFound(request.method.clone())),
     };
 
     // Format response
@@ -1014,7 +1014,11 @@ pub async fn get_exploration_suggestions(
     use rand::Rng;
     
     let exploration_samples = state.config.pheromone.exploration_samples;
-    let exploration_radius = state.config.pheromone.exploration_density_radius;
+    // Measured from the corpus rather than configured — see embedding::calibration.
+    let exploration_radius = state
+        .radius_calibrator
+        .radius(&crate::embedding::calibration::RadiusScope::Global)
+        .await as f32;
     let embedding_dimension = state.config.hub.embedding_dimension;
     
     let mut exploration_suggestions = Vec::new();

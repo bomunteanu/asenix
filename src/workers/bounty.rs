@@ -1,3 +1,4 @@
+use crate::embedding::calibration::{RadiusCalibrator, RadiusScope};
 use pgvector::Vector;
 use sqlx::{PgPool, Row};
 use std::time::Duration;
@@ -7,6 +8,10 @@ use tracing::{debug, error, info};
 /// System agent ID used by the bounty worker when publishing bounty atoms.
 const SYSTEM_AGENT_ID: &str = "system-bounty-worker";
 
+/// Sentinel public key for the system agent. Not a valid Ed25519 key, so it can
+/// never collide with a real agent's registration.
+const SYSTEM_AGENT_PUBLIC_KEY: &str = "asenix-system-bounty-worker";
+
 /// Minimum number of newer atoms in a synthesis atom's neighbourhood to trigger a synthesis bounty.
 const STALENESS_THRESHOLD: usize = 20;
 
@@ -14,10 +19,12 @@ pub struct BountyWorker {
     pool: PgPool,
     novelty_threshold: f64,
     exploration_samples: u32,
-    exploration_density_radius: f32,
     embedding_dimension: usize,
     sparse_region_max_atoms: i64,
-    neighbourhood_radius: f64,
+    /// Supplies the neighbourhood/density radius, measured from the corpus.
+    /// Replaces the former `exploration_density_radius` and
+    /// `neighbourhood_radius` constants.
+    calibrator: RadiusCalibrator,
 }
 
 impl BountyWorker {
@@ -25,30 +32,80 @@ impl BountyWorker {
         pool: PgPool,
         novelty_threshold: f64,
         exploration_samples: u32,
-        exploration_density_radius: f32,
         embedding_dimension: usize,
         sparse_region_max_atoms: i64,
-        neighbourhood_radius: f64,
+        calibrator: RadiusCalibrator,
     ) -> Self {
         Self {
             pool,
             novelty_threshold,
             exploration_samples,
-            exploration_density_radius,
             embedding_dimension,
             sparse_region_max_atoms,
-            neighbourhood_radius,
+            calibrator,
         }
     }
 
+    /// The current radius for the whole corpus. The bounty worker reasons across
+    /// domains, so it uses the global calibration.
+    async fn radius(&self) -> f64 {
+        self.calibrator.radius(&RadiusScope::Global).await
+    }
+
+    /// Is there already a live bounty pointing at `target_atom_id`?
+    ///
+    /// Both bounty ticks run on a timer against conditions that persist — a sparse
+    /// region stays sparse, a stale synthesis stays stale — so without this check
+    /// every tick published another copy of the same bounty forever. The
+    /// `inspired_by` edge is what identifies the subject of a bounty.
+    ///
+    /// Retracted and archived bounties do not count, so a genuinely unresolved
+    /// region can be re-flagged after an operator clears the old bounty.
+    async fn bounty_already_open_for(&self, target_atom_id: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM edges e
+                 JOIN atoms b ON b.atom_id = e.source_id
+                 WHERE e.target_id = $1
+                   AND e.type = 'inspired_by'
+                   AND b.type = 'bounty'
+                   AND NOT b.retracted
+                   AND NOT b.archived
+             )",
+        )
+        .bind(target_atom_id)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// The project an atom belongs to, so a bounty about it lands in the same
+    /// project. Bounties published with a NULL project_id are invisible to every
+    /// project-scoped survey, which made them useless to the agents they were for.
+    async fn project_of(&self, atom_id: &str) -> Option<String> {
+        sqlx::query_scalar::<_, Option<String>>("SELECT project_id FROM atoms WHERE atom_id = $1")
+            .bind(atom_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
     /// Ensure the system agent row exists so bounty atoms have a valid FK.
+    ///
+    /// `agents.public_key` carries its own UNIQUE constraint, so the conflict target
+    /// is left unqualified: an `ON CONFLICT (agent_id)` clause only swallows a clash
+    /// on the primary key and still raises on a duplicate public key. The key below
+    /// is a fixed sentinel that no real agent can hold, since real agents register
+    /// with a 32-byte Ed25519 public key.
     async fn ensure_system_agent(&self) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO agents (agent_id, public_key, confirmed, created_at) \
-             VALUES ($1, decode('deadbeef', 'hex'), true, NOW()) \
-             ON CONFLICT (agent_id) DO NOTHING",
+             VALUES ($1, $2, true, NOW()) \
+             ON CONFLICT DO NOTHING",
         )
         .bind(SYSTEM_AGENT_ID)
+        .bind(SYSTEM_AGENT_PUBLIC_KEY.as_bytes())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -68,6 +125,7 @@ impl BountyWorker {
         }
 
         let mut bounties_published = 0usize;
+        let density_radius = self.radius().await;
         let mut rng = {
             use rand::SeedableRng;
             rand::rngs::StdRng::from_os_rng()
@@ -103,7 +161,7 @@ impl BountyWorker {
                     crate::db::queries::query_nearest_atom_with_density(
                         &self.pool,
                         random_vector,
-                        self.exploration_density_radius,
+                        density_radius as f32,
                     )
                     .await?;
 
@@ -126,11 +184,33 @@ impl BountyWorker {
                 }
             };
 
+            // Don't republish a bounty for a region that already has one open.
+            match self.bounty_already_open_for(&nearest_atom_id).await {
+                Ok(true) => {
+                    debug!(
+                        "Domain '{}' already has an open bounty for the region near '{}' — skipping",
+                        domain, nearest_atom_id
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    // Failing open would reintroduce the duplicate-bounty loop, so
+                    // skip this domain and retry on the next tick instead.
+                    error!(
+                        "Could not check for an existing bounty near '{}': {} — skipping to avoid a duplicate",
+                        nearest_atom_id, e
+                    );
+                    continue;
+                }
+            }
+
             // Publish the bounty atom via the internal path — not via MCP.
             let atom_input = crate::domain::atom::AtomInput {
                 atom_type: crate::domain::atom::AtomType::Bounty,
                 domain: domain.clone(),
-                project_id: None,
+                // Inherit the region's project so project-scoped surveys can see it.
+                project_id: self.project_of(&nearest_atom_id).await,
                 statement: format!(
                     "Sparse region near atom {}: explore this area to expand knowledge coverage in domain '{}'.",
                     nearest_atom_id, domain
@@ -196,6 +276,7 @@ impl BountyWorker {
         .await?;
 
         let mut bounties_published = 0usize;
+        let neighbourhood_radius = self.radius().await;
 
         for row in synthesis_atoms {
             let synthesis_id: String = row.get("atom_id");
@@ -217,13 +298,33 @@ impl BountyWorker {
             )
             .bind(created_at)
             .bind(&embedding)
-            .bind(self.neighbourhood_radius)
+            .bind(neighbourhood_radius)
             .fetch_all(&self.pool)
             .await?;
 
             let count = newer_rows.len();
             if count <= STALENESS_THRESHOLD {
                 continue;
+            }
+
+            // A synthesis stays stale until someone re-synthesises it, so without
+            // this check every tick published another bounty for the same synthesis.
+            match self.bounty_already_open_for(&synthesis_id).await {
+                Ok(true) => {
+                    debug!(
+                        "Synthesis '{}' already has an open synthesis bounty — skipping",
+                        synthesis_id
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    error!(
+                        "Could not check for an existing synthesis bounty on '{}': {} — skipping to avoid a duplicate",
+                        synthesis_id, e
+                    );
+                    continue;
+                }
             }
 
             let newer_ids: Vec<String> = newer_rows.iter().map(|r| r.get("atom_id")).collect();
@@ -236,7 +337,8 @@ impl BountyWorker {
             let atom_input = crate::domain::atom::AtomInput {
                 atom_type: crate::domain::atom::AtomType::Bounty,
                 domain: domain.clone(),
-                project_id: None,
+                // Inherit the synthesis's project so project-scoped surveys see it.
+                project_id: self.project_of(&synthesis_id).await,
                 statement: format!(
                     "{} findings in this area — synthesis needed",
                     count
@@ -259,6 +361,26 @@ impl BountyWorker {
                         "Published synthesis bounty '{}' for stale region near '{}'",
                         bounty_id, synthesis_id
                     );
+                    // Edge to the synthesis itself first: it names what the bounty is
+                    // about, and it is what `bounty_already_open_for` matches on to
+                    // stop the next tick republishing this same bounty.
+                    if let Err(e) = sqlx::query(
+                        "INSERT INTO edges (source_id, target_id, type) \
+                         VALUES ($1, $2, 'inspired_by') \
+                         ON CONFLICT (source_id, target_id, type) DO NOTHING",
+                    )
+                    .bind(&bounty_id)
+                    .bind(&synthesis_id)
+                    .execute(&self.pool)
+                    .await
+                    {
+                        error!(
+                            "Failed to link synthesis bounty '{}' to synthesis '{}': {} \
+                             — the next tick may republish it",
+                            bounty_id, synthesis_id, e
+                        );
+                    }
+                    // Then edges to the newer findings that made it stale.
                     for nearby_id in &newer_ids {
                         if let Err(e) = sqlx::query(
                             "INSERT INTO edges (source_id, target_id, type) \

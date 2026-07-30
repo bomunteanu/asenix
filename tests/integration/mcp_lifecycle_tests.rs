@@ -94,8 +94,19 @@ async fn test_mcp_initialize_lifecycle() {
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let response_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     
+    // This test is about the lifecycle — that tools/list works inside an
+    // initialized session — not about which tools exist. The exact surface is
+    // asserted once, in tests/unit/mcp_tools_tests.rs; duplicating the count here
+    // is how this file ended up pinned to a 14-tool surface that no longer exists.
     let tools = response_json.get("result").unwrap().get("tools").unwrap().as_array().unwrap();
-    assert_eq!(tools.len(), 14); // 14 tools including artifact tools
+    assert!(
+        !tools.is_empty(),
+        "an initialized session should be able to list tools"
+    );
+    assert!(
+        tools.iter().all(|t| t.get("name").is_some()),
+        "every advertised tool must have a name"
+    );
 }
 
 #[serial]

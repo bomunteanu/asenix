@@ -120,6 +120,9 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub storage: Arc<crate::storage::LocalStorage>,
     pub session_store: Arc<crate::api::mcp_session::SessionStore>,
+    /// Serves the current neighbourhood radius, measured from the corpus rather
+    /// than hand-tuned. See `crate::embedding::calibration`.
+    pub radius_calibrator: crate::embedding::calibration::RadiusCalibrator,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -150,6 +153,9 @@ impl AppState {
             crate::domain::condition::ConditionRegistry::new()
         ));
 
+        let radius_calibrator =
+            crate::embedding::calibration::RadiusCalibrator::new(config.radius.clone());
+
         Ok(Self {
             pool,
             graph_cache,
@@ -163,6 +169,7 @@ impl AppState {
             metrics: Arc::new(Metrics::default()),
             storage,
             session_store: Arc::new(crate::api::mcp_session::SessionStore::new()),
+            radius_calibrator,
         })
     }
 }

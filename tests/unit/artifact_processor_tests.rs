@@ -1,61 +1,8 @@
 use asenix::api::artifact_processor::{InlineArtifact, ArtifactContent, TreeEntry};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use asenix::storage::{StorageBackend, StorageError};
 use blake3::Hasher;
 use hex;
-use tempfile::TempDir;
-use tokio::fs;
 
-// Mock storage for testing
-struct TestStorage {
-    temp_dir: TempDir,
-}
-
-impl TestStorage {
-    fn new() -> Self {
-        Self {
-            temp_dir: TempDir::new().unwrap(),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl StorageBackend for TestStorage {
-    async fn put(&self, hash: &str, data: Vec<u8>) -> Result<(), StorageError> {
-        let path = self.temp_dir.path().join(hash);
-        fs::write(path, data).await
-            .map_err(StorageError::Io)
-    }
-    
-    async fn get(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
-        let path = self.temp_dir.path().join(hash);
-        fs::read(path).await
-            .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound {
-                StorageError::NotFound(hash.to_string())
-            } else {
-                StorageError::Io(e)
-            })
-    }
-    
-    async fn exists(&self, hash: &str) -> Result<bool, StorageError> {
-        let path = self.temp_dir.path().join(hash);
-        Ok(fs::metadata(path).await.is_ok())
-    }
-    
-    async fn delete(&self, hash: &str) -> Result<(), StorageError> {
-        let path = self.temp_dir.path().join(hash);
-        fs::remove_file(path).await
-            .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound {
-                StorageError::NotFound(hash.to_string())
-            } else {
-                StorageError::Io(e)
-            })
-    }
-    
-    fn base_path(&self) -> &std::path::PathBuf {
-        unimplemented!()
-    }
-}
 
 #[cfg(test)]
 mod tests {

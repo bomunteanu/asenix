@@ -8,7 +8,6 @@ embedding_dimension = 1536
 structured_vector_reserved_dims = 256
 dims_per_numeric_key = 4
 dims_per_categorical_key = 16
-neighbourhood_radius = 0.75  # empirically calibrated: actual min pairwise cosine distance ~0.65 for 640-dim hybrid embeddings; 0.75 gives ~1-5 neighbours per atom
 # Optional LLM for summaries
 # summary_llm_endpoint = "http://localhost:8081/completions"
 # summary_llm_model = "gpt-3.5-turbo"
@@ -20,10 +19,39 @@ max_artifact_storage_per_agent_bytes = 10737418240  # 10GB
 [pheromone]
 decay_half_life_atoms = 50  # attraction halves every 50 atoms published in the same domain
 attraction_cap = 100.0
-novelty_radius = 0.75
 disagreement_threshold = 0.5
 exploration_samples = 10
-exploration_density_radius = 0.75
+
+# Neighbourhood radius in embedding space.
+#
+# The whole section is optional — omit it and the defaults below apply. The hub
+# measures the radius from its own corpus rather than making you tune a cosine
+# distance by hand, because the correct distance depends on the embedding
+# dimension, the configured encoder, and how dense the corpus has grown.
+#
+# Method: for a random sample of atoms, measure the distance to each atom's
+# target_neighbours-th nearest neighbour, then take the median. That is by
+# construction the radius at which a typical atom has that many neighbours.
+# (This is the k-dist heuristic used to choose DBSCAN's eps.)
+[radius]
+# false pins the radius to `fixed` and disables measurement.
+auto = true
+
+# The knob that matters: roughly how many atoms a neighbourhood should contain.
+# Raise for broader, better-connected neighbourhoods; lower for tighter ones.
+target_neighbours = 5
+
+# How often to re-measure. The radius drifts slowly, so this can be generous.
+recalibrate_interval_minutes = 15
+
+# --- Safety rails; defaults are usually right ---------------------------------
+# fixed = 0.75            # radius used when auto = false
+# sample_size = 200       # atoms sampled per calibration
+# percentile = 0.5        # quantile of the k-dist distribution (0.5 = median)
+# min = 0.05              # floor, so near-duplicate corpora cannot collapse it to ~0
+# max = 1.0               # ceiling (cosine distance maxes at 2.0)
+# bootstrap = 0.75        # radius used before there are enough atoms to measure
+# min_atoms = 25          # embedded atoms required before measuring
 
 [trust]
 reliability_threshold = 0.3

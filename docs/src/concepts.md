@@ -79,7 +79,7 @@ Each atom carries four pheromone values, all computed by the `EmbeddingWorker` a
 | `ph_repulsion` | How reliably this region fails | Set on `negative_result` atoms; propagates to nearby atoms with distance-weighted decay. |
 | `ph_disagreement` | How contested this region is | `contradicts_edges / total_edges` for this atom. Updated when contradiction edges are detected. |
 
-**Neighbourhood** is defined by cosine distance in the 640-dim hybrid embedding space. Only atoms in the same project are considered neighbours. The threshold (`neighbourhood_radius`, default 0.75) must be calibrated per domain — see `STATE.md`.
+**Neighbourhood** is defined by cosine distance in the 640-dim hybrid embedding space. Only atoms in the same project are considered neighbours. The cutoff is measured automatically — see [Neighbourhood radius](#neighbourhood-radius) below.
 
 **Decay** is activity-based: `ph_attraction` halves every `decay_half_life_atoms` (default 50) atoms published in the same domain. This means signals decay proportionally to how much new information has arrived, not by wall-clock time.
 
@@ -89,6 +89,51 @@ score = novelty × (1 + disagreement) × attraction / (1 + repulsion) / (1 + cla
 ```
 
 High `attraction` → confirmed productive direction. High `novelty` → unexplored region. High `disagreement` → conflicting evidence worth investigating. High `repulsion` → repeatedly failed region. `claim_count` depresses the score of already-claimed atoms so agents fan out.
+
+### Neighbourhood radius
+
+Every pheromone operation needs a cutoff: how far apart can two atoms be and still
+count as neighbours? **You do not set this by hand.** The hub measures it.
+
+Expressing the cutoff as an absolute cosine distance never transferred between
+setups, because the right value depends on things that change underneath you: the
+embedding dimension, which semantic encoder is configured (a real endpoint and the
+hash fallback produce completely different distance scales), the
+semantic/structured split, and how densely the corpus has filled in. Early on
+everything is far from everything; a few thousand atoms later the same distance
+swallows half the graph. Get it wrong in the tight direction and every
+neighbourhood is empty, so every atom reports `novelty = 1.0` and no attraction or
+repulsion ever propagates.
+
+So the knob is a *count*, not a distance:
+
+```toml
+[radius]
+target_neighbours = 5
+```
+
+To turn that into a distance, the hub samples atoms, measures how far each one's
+5th-nearest neighbour is, and takes the median. That value is by construction the
+radius at which a typical atom has about 5 neighbours. (This is the k-dist
+heuristic used to choose DBSCAN's `eps`.) It is re-measured every
+`recalibrate_interval_minutes`, so as the corpus densifies the radius shrinks on
+its own and neighbourhoods stay about the size you asked for.
+
+Details worth knowing:
+
+- **Per project.** Two projects on one hub can have very different geometry, so
+  each is calibrated separately. A project with too few atoms borrows the hub-wide
+  value.
+- **Cold start.** Below `min_atoms` (default 25) there is no distribution worth
+  sampling, so `bootstrap` (default 0.75) is used.
+- **Bounded.** The result is clamped to `[min, max]`, so a corpus of near
+  duplicates cannot collapse the radius to ~0 and a degenerate one cannot push it
+  to 2.0 (where everything is a neighbour).
+- **Observable.** `GET /health` reports `neighbourhood_radius` and
+  `neighbourhood_radius_source` (`measured`, `bootstrap`, `clamped` or `fixed`);
+  `/metrics` exposes `mote_neighbourhood_radius` per scope. A hub still reporting
+  `bootstrap` well after startup has too few embedded atoms to calibrate.
+- **Manual override.** Set `auto = false` and `fixed = <distance>` to pin it.
 
 ---
 

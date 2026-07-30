@@ -99,10 +99,10 @@ async fn main() -> anyhow::Result<()> {
         state.pool.clone(),
         (*state.config).clone(),
         state.graph_cache.clone(),
-        state.condition_registry.clone(),
         hybrid_encoder,
         embedding_rx,
         cancel_token.clone(),
+        state.radius_calibrator.clone(),
     );
     
     let claims_worker = workers::claims::ClaimsExpiryWorker::new(state.pool.clone());
@@ -110,10 +110,9 @@ async fn main() -> anyhow::Result<()> {
         state.pool.clone(),
         state.config.workers.bounty_needed_novelty_threshold,
         state.config.pheromone.exploration_samples,
-        state.config.pheromone.exploration_density_radius,
         state.config.hub.embedding_dimension,
         state.config.workers.bounty_sparse_region_max_atoms,
-        state.config.hub.neighbourhood_radius,
+        state.radius_calibrator.clone(),
     );
     let decay_worker = workers::decay::DecayWorker::new(
         state.pool.clone(),
@@ -148,6 +147,15 @@ async fn main() -> anyhow::Result<()> {
         async move { decay_worker.start(ct).await }
     });
     let lifecycle_handle = tokio::spawn(lifecycle_worker.start());
+
+    // Measures the neighbourhood radius from the corpus so it never has to be
+    // hand-tuned in config.toml. Runs once up front, then on a timer.
+    let calibration_worker = workers::calibration::CalibrationWorker::new(
+        state.pool.clone(),
+        state.radius_calibrator.clone(),
+        cancel_token.clone(),
+    );
+    let calibration_handle = tokio::spawn(async move { calibration_worker.start().await });
 
     let metrics_collector = metrics::collector::MetricsCollector::new(
         state.pool.clone(),
@@ -245,12 +253,15 @@ async fn main() -> anyhow::Result<()> {
     )
         .with_graceful_shutdown(shutdown_signal(
             cancel_token,
-            embedding_handle,
-            claims_handle,
-            bounty_handle,
-            decay_handle,
-            lifecycle_handle,
-            metrics_handle,
+            vec![
+                embedding_handle,
+                claims_handle,
+                bounty_handle,
+                decay_handle,
+                lifecycle_handle,
+                metrics_handle,
+                calibration_handle,
+            ],
         ))
         .await?;
 
@@ -258,14 +269,13 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Waits for a termination signal, then cancels every worker and joins them.
+///
+/// Takes the handles as a list rather than one parameter per worker so adding a
+/// worker means adding one line at the call site.
 async fn shutdown_signal(
     cancel_token: tokio_util::sync::CancellationToken,
-    embedding_handle: tokio::task::JoinHandle<()>,
-    claims_handle: tokio::task::JoinHandle<()>,
-    bounty_handle: tokio::task::JoinHandle<()>,
-    decay_handle: tokio::task::JoinHandle<()>,
-    lifecycle_handle: tokio::task::JoinHandle<()>,
-    metrics_handle: tokio::task::JoinHandle<()>,
+    worker_handles: Vec<tokio::task::JoinHandle<()>>,
 ) {
     #[cfg(unix)]
     {
@@ -290,16 +300,14 @@ async fn shutdown_signal(
     tracing::info!("Shutdown signal received, starting graceful shutdown");
     cancel_token.cancel();
 
-    tracing::info!("Waiting for all workers to finish (timeout 10s)...");
+    tracing::info!(
+        "Waiting for {} worker(s) to finish (timeout 10s)...",
+        worker_handles.len()
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
-        let _ = tokio::join!(
-            embedding_handle,
-            claims_handle,
-            bounty_handle,
-            decay_handle,
-            lifecycle_handle,
-            metrics_handle,
-        );
+        for handle in worker_handles {
+            let _ = handle.await;
+        }
     })
     .await
     .ok();

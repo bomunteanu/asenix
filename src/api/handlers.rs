@@ -18,6 +18,12 @@ pub struct HealthResponse {
     pub graph_nodes: usize,
     pub graph_edges: usize,
     pub embedding_queue_depth: usize,
+    /// Current global neighbourhood radius, measured from the corpus.
+    pub neighbourhood_radius: f64,
+    /// How that radius was arrived at: "measured", "bootstrap", "clamped" or "fixed".
+    /// A hub still reporting "bootstrap" long after startup has too few embedded
+    /// atoms to calibrate.
+    pub neighbourhood_radius_source: String,
 }
 
 #[derive(Default)]
@@ -133,7 +139,42 @@ impl Metrics {
         output.push_str("# HELP mote_embedding_queue_depth Current embedding queue depth\n");
         output.push_str("# TYPE mote_embedding_queue_depth gauge\n");
         output.push_str(&format!("mote_embedding_queue_depth {}\n", embedding_queue_depth));
-        
+
+        // The neighbourhood radius is measured, not configured, so it has to be
+        // observable — otherwise there is no way to tell a healthy calibration
+        // from one stuck on the bootstrap value.
+        let radii = state.radius_calibrator.snapshot().await;
+        output.push_str(
+            "# HELP mote_neighbourhood_radius Calibrated cosine-distance neighbourhood radius\n",
+        );
+        output.push_str("# TYPE mote_neighbourhood_radius gauge\n");
+        for (scope, calibrated) in &radii {
+            let scope_label = match scope {
+                crate::embedding::calibration::RadiusScope::Global => "global".to_string(),
+                crate::embedding::calibration::RadiusScope::Project(id) => id.clone(),
+            };
+            output.push_str(&format!(
+                "mote_neighbourhood_radius{{scope=\"{}\",source=\"{}\"}} {}\n",
+                scope_label,
+                calibrated.source.as_str(),
+                calibrated.radius
+            ));
+        }
+        output.push_str(
+            "# HELP mote_neighbourhood_radius_corpus_size Embedded atoms in the calibration scope\n",
+        );
+        output.push_str("# TYPE mote_neighbourhood_radius_corpus_size gauge\n");
+        for (scope, calibrated) in &radii {
+            let scope_label = match scope {
+                crate::embedding::calibration::RadiusScope::Global => "global".to_string(),
+                crate::embedding::calibration::RadiusScope::Project(id) => id.clone(),
+            };
+            output.push_str(&format!(
+                "mote_neighbourhood_radius_corpus_size{{scope=\"{}\"}} {}\n",
+                scope_label, calibrated.corpus_size
+            ));
+        }
+
         Ok(output)
     }
 }
@@ -165,12 +206,23 @@ pub async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResp
     .await
     .unwrap_or(0);
 
+    let scope = crate::embedding::calibration::RadiusScope::Global;
+    let neighbourhood_radius = state.radius_calibrator.radius(&scope).await;
+    let neighbourhood_radius_source = state
+        .radius_calibrator
+        .current(&scope)
+        .await
+        .map(|c| c.source.as_str().to_string())
+        .unwrap_or_else(|| "bootstrap".to_string());
+
     Json(HealthResponse {
         status: "healthy".to_string(),
         database: "connected".to_string(),
         graph_nodes,
         graph_edges,
         embedding_queue_depth: embedding_queue_depth as usize,
+        neighbourhood_radius,
+        neighbourhood_radius_source,
     })
 }
 
@@ -444,10 +496,9 @@ pub async fn trigger_bounty_tick(
         state.pool.clone(),
         state.config.workers.bounty_needed_novelty_threshold,
         state.config.pheromone.exploration_samples,
-        state.config.pheromone.exploration_density_radius,
         state.config.hub.embedding_dimension,
         state.config.workers.bounty_sparse_region_max_atoms,
-        state.config.hub.neighbourhood_radius,
+        state.radius_calibrator.clone(),
     );
 
     match worker.run_bounty_tick().await {

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::config;
 
@@ -33,26 +33,6 @@ pub struct PackInfo {
     pub file_count: usize,
     pub has_bounty: bool,
     pub has_requirements: bool,
-}
-
-/// Load and validate a domain pack from the installed location.
-pub fn load_pack(name: &str) -> Result<DomainToml> {
-    let dir = config::domain_pack_dir(name);
-    let toml_path = dir.join("domain.toml");
-
-    if !dir.exists() {
-        anyhow::bail!(
-            "domain pack '{}' is not installed\n  \
-             hint: Run `asenix domain install <path>` first",
-            name
-        );
-    }
-
-    let content = fs::read_to_string(&toml_path)
-        .with_context(|| format!("domain.toml not found in {}", dir.display()))?;
-
-    toml::from_str::<DomainToml>(&content)
-        .with_context(|| format!("domain.toml in '{}' is malformed", name))
 }
 
 /// Copy a domain pack from `src` into `~/.config/asenix/domains/<name>/`.
@@ -250,30 +230,6 @@ mod tests {
             fs::write(src.path().join("domain.toml"), "description = \"No name field\"\n").unwrap();
             let result = install_pack(src.path());
             assert!(result.is_err());
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn load_pack_roundtrip() {
-        with_config_dir(|| {
-            let src = TempDir::new().unwrap();
-            write_domain_toml(src.path(), "roundtrip", "Round trip test");
-            install_pack(src.path()).unwrap();
-
-            let pack = load_pack("roundtrip").unwrap();
-            assert_eq!(pack.name, "roundtrip");
-            assert_eq!(pack.description, "Round trip test");
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn load_pack_fails_for_missing_domain() {
-        with_config_dir(|| {
-            let result = load_pack("nonexistent");
-            assert!(result.is_err());
-            assert!(result.unwrap_err().to_string().contains("not installed"));
         });
     }
 

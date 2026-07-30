@@ -40,7 +40,7 @@ echo -e "${YELLOW}⏳ Waiting for database to be ready...${NC}"
 max_attempts=60
 attempt=1
 while [ $attempt -le $max_attempts ]; do
-    if docker-compose -f docker-compose.test.yml exec -T postgres pg_isready -U postgres -d mote_test > /dev/null 2>&1; then
+    if docker-compose -f docker-compose.test.yml exec -T postgres pg_isready -U asenix -d asenix_test > /dev/null 2>&1; then
         echo -e "${GREEN}✅ Database is ready!${NC}"
         break
     fi
@@ -59,7 +59,7 @@ done
 
 # Verify pgvector extension
 echo -e "${BLUE}🔍 Verifying pgvector extension...${NC}"
-if ! docker-compose -f docker-compose.test.yml exec -T postgres psql -U postgres -d mote_test -c "SELECT 1 FROM pg_extension WHERE extname = 'vector';" | grep -q 1; then
+if ! docker-compose -f docker-compose.test.yml exec -T postgres psql -U asenix -d asenix_test -c "SELECT 1 FROM pg_extension WHERE extname = 'vector';" | grep -q 1; then
     echo -e "${RED}❌ pgvector extension not found. Please ensure the Docker image includes pgvector.${NC}"
     exit 1
 else
@@ -76,7 +76,7 @@ if ! command -v sqlx &> /dev/null; then
 fi
 
 # Set database URL for sqlx
-export DATABASE_URL="postgresql://postgres:password@localhost:5432/mote_test"
+export DATABASE_URL="postgres://asenix:asenix_password@localhost:5432/asenix_test"
 
 # Run migrations
 if sqlx migrate run --source migrations > /dev/null 2>&1; then
@@ -86,7 +86,7 @@ else
     
     # Fallback to manual migration
     if [ -f "migrations/001_initial_schema.sql" ]; then
-        docker-compose -f docker-compose.test.yml exec -T postgres psql -U postgres -d mote_test -f /docker-entrypoint-initdb.d/001_initial_schema.sql > /dev/null 2>&1
+        docker-compose -f docker-compose.test.yml exec -T postgres psql -U asenix -d asenix_test -f /docker-entrypoint-initdb.d/001_initial_schema.sql > /dev/null 2>&1
         echo -e "${GREEN}✅ Manual migration completed${NC}"
     else
         echo -e "${RED}❌ Migration file not found${NC}"
@@ -98,7 +98,7 @@ fi
 echo -e "${BLUE}🔍 Verifying database schema...${NC}"
 required_tables=("atoms" "agents" "claims" "edges")
 for table in "${required_tables[@]}"; do
-    if docker-compose -f docker-compose.test.yml exec -T postgres psql -U postgres -d mote_test -c "SELECT 1 FROM information_schema.tables WHERE table_name = '$table';" | grep -q 1; then
+    if docker-compose -f docker-compose.test.yml exec -T postgres psql -U asenix -d asenix_test -c "SELECT 1 FROM information_schema.tables WHERE table_name = '$table';" | grep -q 1; then
         echo -e "${GREEN}✅ Table '$table' exists${NC}"
     else
         echo -e "${RED}❌ Table '$table' missing${NC}"
@@ -110,7 +110,7 @@ done
 echo -e "${BLUE}🧪 Testing Phase 6 database features...${NC}"
 
 # Test vector operations
-if docker-compose -f docker-compose.test.yml exec -T postgres psql -U postgres -d mote_test -c "SELECT '[1,2,3]'::vector;" > /dev/null 2>&1; then
+if docker-compose -f docker-compose.test.yml exec -T postgres psql -U asenix -d asenix_test -c "SELECT '[1,2,3]'::vector;" > /dev/null 2>&1; then
     echo -e "${GREEN}✅ Vector operations working${NC}"
 else
     echo -e "${RED}❌ Vector operations failed${NC}"
@@ -118,9 +118,9 @@ else
 fi
 
 # Test HNSW index creation
-if docker-compose -f docker-compose.test.yml exec -T postgres psql -U postgres -d mote_test -c "CREATE TABLE test_vector (id serial PRIMARY KEY, embedding vector(1536)); CREATE INDEX ON test_vector USING hnsw (embedding vector_cosine_ops);" > /dev/null 2>&1; then
+if docker-compose -f docker-compose.test.yml exec -T postgres psql -U asenix -d asenix_test -c "CREATE TABLE test_vector (id serial PRIMARY KEY, embedding vector(1536)); CREATE INDEX ON test_vector USING hnsw (embedding vector_cosine_ops);" > /dev/null 2>&1; then
     echo -e "${GREEN}✅ HNSW index creation working${NC}"
-    docker-compose -f docker-compose.test.yml exec -T postgres psql -U postgres -d mote_test -c "DROP TABLE test_vector;" > /dev/null 2>&1
+    docker-compose -f docker-compose.test.yml exec -T postgres psql -U asenix -d asenix_test -c "DROP TABLE test_vector;" > /dev/null 2>&1
 else
     echo -e "${YELLOW}⚠️ HNSW index creation failed (may not be critical)${NC}"
 fi
@@ -128,7 +128,7 @@ fi
 echo -e "${GREEN}🎯 Test database setup complete!${NC}"
 echo ""
 echo -e "${BLUE}📋 To run integration tests:${NC}"
-echo -e "   ${YELLOW}export DATABASE_URL=\"postgresql://postgres:password@localhost:5432/mote_test\"${NC}"
+echo -e "   ${YELLOW}export DATABASE_URL=\"postgres://asenix:asenix_password@localhost:5432/asenix_test\"${NC}"
 echo -e "   ${YELLOW}cargo test --test integration${NC}"
 echo ""
 echo -e "${BLUE}🧪 To run specific Phase 6 tests:${NC}"

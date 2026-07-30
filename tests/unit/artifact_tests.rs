@@ -1,44 +1,115 @@
+//! Artifact HTTP endpoints: PUT/GET/HEAD, metadata, tree listing, path resolution.
+//!
+//! Complements `integration/artifact_processing_tests.rs`, which exercises the
+//! storage layer beneath these routes rather than the routes themselves.
+//!
+//! The previous version of this file never ran. Its `setup_test_app` restated a
+//! `Config` literal with `HubConfig` fields (`database_url`, `max_blob_size`,
+//! `max_storage_per_agent`) that no longer exist, and it uploaded with a bare
+//! `x-agent-id` header — uploads have since required a confirmed agent and an
+//! Ed25519 signature over the content hash, so every PUT would have 400'd. It now
+//! registers a real signing agent, which also lets it assert that unsigned and
+//! wrongly-signed uploads are refused.
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
+use serial_test::serial;
 use tower::ServiceExt;
 
 use asenix::api::artifacts::*;
-use asenix::config::{Config, HubConfig};
 use asenix::state::AppState;
 use asenix::storage::LocalStorage;
-use sqlx::PgPool;
 
-async fn setup_test_app() -> axum::Router {
-    // Use a temporary directory for test artifacts
+const AGENT_ID: &str = "artifact-test-agent";
+
+/// A router plus the key the test agent uploads with.
+struct Harness {
+    app: axum::Router,
+    key: SigningKey,
+}
+
+impl Harness {
+    /// `X-Signature` is an Ed25519 signature over the hex hash string.
+    fn sign(&self, hash: &str) -> String {
+        hex::encode(self.key.sign(hash.as_bytes()).to_bytes())
+    }
+
+    fn put(&self, hash: &str, artifact_type: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/artifacts/{}", hash))
+            .header("content-type", "application/octet-stream")
+            .header("x-artifact-type", artifact_type)
+            .header("x-agent-id", AGENT_ID)
+            .header("x-signature", self.sign(hash))
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn status_of(&self, request: Request<Body>) -> StatusCode {
+        self.app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    async fn get(&self, path: String) -> axum::response::Response {
+        self.app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn upload_blob(&self, data: &[u8]) -> String {
+        let hash = blake3::hash(data).to_hex().to_string();
+        let status = self.status_of(self.put(&hash, "blob", data.to_vec())).await;
+        assert_eq!(status, StatusCode::OK, "blob upload should succeed");
+        hash
+    }
+}
+
+async fn setup() -> Harness {
     let temp_dir = std::env::temp_dir().join("asenix_artifact_tests");
     tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let storage = std::sync::Arc::new(LocalStorage::new(temp_dir.clone()));
 
-    // Create test storage
-    let storage = std::sync::Arc::new(LocalStorage::new(temp_dir));
+    let mut config = crate::test_config();
+    config.hub.artifact_storage_path = temp_dir.to_string_lossy().to_string();
+    config.hub.max_artifact_blob_bytes = 1024 * 1024; // 1MB
+    config.hub.max_artifact_storage_per_agent_bytes = 10 * 1024 * 1024; // 10MB
 
-    // Create test config
-    let config = Config {
-        hub: HubConfig {
-            listen_address: "127.0.0.1:0".to_string(),
-            database_url: "postgresql://test".to_string(),
-            artifact_storage_path: temp_dir.to_string_lossy().to_string(),
-            max_blob_size: 1024 * 1024, // 1MB
-            max_storage_per_agent: 10 * 1024 * 1024, // 10MB
-        },
-        pheromone: Default::default(),
-        trust: Default::default(),
-        workers: Default::default(),
-        acceptance: Default::default(),
-    };
-
-    // Create a mock pool (we'll use a simple in-memory setup for unit tests)
-    // For actual database operations, we'd need a test database
-    let pool = PgPool::connect("postgresql://test")
+    let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string()
+    });
+    let pool = sqlx::PgPool::connect(&database_url)
         .await
-        .expect("Failed to create test database pool");
+        .expect("Failed to connect to test database");
+
+    sqlx::query("TRUNCATE TABLE artifacts CASCADE")
+        .execute(&pool)
+        .await
+        .expect("truncate artifacts");
+
+    // A confirmed agent whose public key the upload signature is checked against.
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    sqlx::query(
+        "INSERT INTO agents (agent_id, public_key, confirmed, created_at)
+         VALUES ($1, $2, true, NOW())
+         ON CONFLICT (agent_id) DO UPDATE SET public_key = EXCLUDED.public_key, confirmed = true",
+    )
+    .bind(AGENT_ID)
+    .bind(key.verifying_key().as_bytes().to_vec())
+    .execute(&pool)
+    .await
+    .expect("insert signing agent");
 
     let (embedding_tx, _embedding_rx) = tokio::sync::mpsc::channel::<String>(100);
     let state = AppState::new(
@@ -51,339 +122,287 @@ async fn setup_test_app() -> axum::Router {
     .await
     .unwrap();
 
-    axum::Router::new()
+    let app = axum::Router::new()
         .route("/artifacts/:hash", axum::routing::put(put_artifact))
         .route("/artifacts/:hash", axum::routing::get(get_artifact))
         .route("/artifacts/:hash", axum::routing::head(head_artifact))
         .route("/artifacts/:hash/meta", axum::routing::get(get_artifact_metadata))
         .route("/artifacts/:hash/ls", axum::routing::get(list_artifact_tree))
-        .route("/artifacts/:hash/resolve/*path", axum::routing::get(resolve_artifact_path))
-        .with_state(std::sync::Arc::new(state))
+        .route(
+            "/artifacts/:hash/resolve/*path",
+            axum::routing::get(resolve_artifact_path),
+        )
+        .with_state(std::sync::Arc::new(state));
+
+    Harness { app, key }
 }
 
+// ---------------------------------------------------------------------------
+// Upload
+// ---------------------------------------------------------------------------
+
+#[serial]
 #[tokio::test]
-async fn test_put_artifact_blob() {
-    let app = setup_test_app().await;
-    
-    let test_data = b"Hello, World!";
-    let hash = blake3::hash(test_data).to_hex().to_string();
-    
+async fn a_signed_blob_uploads() {
+    let h = setup().await;
+    h.upload_blob(b"Hello, World!").await;
+}
+
+/// Content addressing only holds if the server recomputes the hash. Trusting the
+/// URL would let a caller store arbitrary bytes under any address.
+#[serial]
+#[tokio::test]
+async fn a_body_that_does_not_match_the_hash_is_rejected() {
+    let h = setup().await;
+    let hash = blake3::hash(b"the declared content").to_hex().to_string();
+
+    let status = h
+        .status_of(h.put(&hash, "blob", b"entirely different bytes".to_vec()))
+        .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[serial]
+#[tokio::test]
+async fn an_unsigned_upload_is_refused() {
+    let h = setup().await;
+    let data = b"unsigned";
+    let hash = blake3::hash(data).to_hex().to_string();
+
     let request = Request::builder()
         .method("PUT")
         .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/octet-stream")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef") // Mock signature
-        .body(Body::from(test_data.to_vec()))
+        .header("x-artifact-type", "blob")
+        .header("x-agent-id", AGENT_ID)
+        .body(Body::from(data.to_vec()))
         .unwrap();
 
-    let response = app.oneshot(request).await.unwrap();
-    
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(h.status_of(request).await, StatusCode::UNAUTHORIZED);
 }
 
+#[serial]
 #[tokio::test]
-async fn test_put_artifact_tree() {
-    let app = setup_test_app().await;
-    
-    let tree_manifest = json!({
-        "type": "tree",
-        "entries": [
-            {
-                "path": "data.txt",
-                "hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
-                "size": 13,
-                "type": "blob"
-            }
-        ]
-    });
-    
-    let tree_data = serde_json::to_vec(&tree_manifest).unwrap();
-    let hash = blake3::hash(&tree_data).to_hex().to_string();
-    
+async fn an_upload_signed_by_the_wrong_key_is_refused() {
+    let h = setup().await;
+    let data = b"wrongly signed";
+    let hash = blake3::hash(data).to_hex().to_string();
+
+    let impostor = SigningKey::from_bytes(&[9u8; 32]);
     let request = Request::builder()
         .method("PUT")
         .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/json")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef") // Mock signature
-        .body(Body::from(tree_data))
+        .header("x-artifact-type", "blob")
+        .header("x-agent-id", AGENT_ID)
+        .header(
+            "x-signature",
+            hex::encode(impostor.sign(hash.as_bytes()).to_bytes()),
+        )
+        .body(Body::from(data.to_vec()))
         .unwrap();
 
-    let response = app.oneshot(request).await.unwrap();
-    
+    assert_eq!(h.status_of(request).await, StatusCode::UNAUTHORIZED);
+}
+
+#[serial]
+#[tokio::test]
+async fn an_upload_from_an_unknown_agent_is_refused() {
+    let h = setup().await;
+    let data = b"stranger";
+    let hash = blake3::hash(data).to_hex().to_string();
+
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/artifacts/{}", hash))
+        .header("x-artifact-type", "blob")
+        .header("x-agent-id", "no-such-agent")
+        .header("x-signature", h.sign(&hash))
+        .body(Body::from(data.to_vec()))
+        .unwrap();
+
+    assert_eq!(h.status_of(request).await, StatusCode::UNAUTHORIZED);
+}
+
+#[serial]
+#[tokio::test]
+async fn an_upload_without_an_artifact_type_is_rejected() {
+    let h = setup().await;
+    let data = b"typeless";
+    let hash = blake3::hash(data).to_hex().to_string();
+
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/artifacts/{}", hash))
+        .header("x-agent-id", AGENT_ID)
+        .header("x-signature", h.sign(&hash))
+        .body(Body::from(data.to_vec()))
+        .unwrap();
+
+    assert_eq!(h.status_of(request).await, StatusCode::BAD_REQUEST);
+}
+
+#[serial]
+#[tokio::test]
+async fn re_uploading_the_same_artifact_is_idempotent() {
+    let h = setup().await;
+    let data = b"uploaded twice";
+    let hash = h.upload_blob(data).await;
+
+    let response = h
+        .app
+        .clone()
+        .oneshot(h.put(&hash, "blob", data.to_vec()))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-}
 
-#[tokio::test]
-async fn test_get_artifact_blob() {
-    let app = setup_test_app().await;
-    
-    // First put an artifact
-    let test_data = b"Hello, World!";
-    let hash = blake3::hash(test_data).to_hex().to_string();
-    
-    let put_request = Request::builder()
-        .method("PUT")
-        .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/octet-stream")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef")
-        .body(Body::from(test_data.to_vec()))
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
         .unwrap();
-
-    let put_response = app.oneshot(put_request).await.unwrap();
-    assert_eq!(put_response.status(), StatusCode::OK);
-    
-    // Then get it
-    let get_request = Request::builder()
-        .method("GET")
-        .uri(format!("/artifacts/{}", hash))
-        .body(Body::empty())
-        .unwrap();
-
-    let get_response = app.oneshot(get_request).await.unwrap();
-    assert_eq!(get_response.status(), StatusCode::OK);
-    
-    let body = axum::body::to_bytes(get_response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(body, test_data);
-}
-
-#[tokio::test]
-async fn test_head_artifact_exists() {
-    let app = setup_test_app().await;
-    
-    // First put an artifact
-    let test_data = b"Hello, World!";
-    let hash = blake3::hash(test_data).to_hex().to_string();
-    
-    let put_request = Request::builder()
-        .method("PUT")
-        .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/octet-stream")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef")
-        .body(Body::from(test_data.to_vec()))
-        .unwrap();
-
-    let put_response = app.oneshot(put_request).await.unwrap();
-    assert_eq!(put_response.status(), StatusCode::OK);
-    
-    // Then check if it exists with HEAD
-    let head_request = Request::builder()
-        .method("HEAD")
-        .uri(format!("/artifacts/{}", hash))
-        .body(Body::empty())
-        .unwrap();
-
-    let head_response = app.oneshot(head_request).await.unwrap();
-    assert_eq!(head_response.status(), StatusCode::OK);
-    
-    // Should have content-length header
-    assert!(head_response.headers().contains_key("content-length"));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        head_response.headers().get("content-length").unwrap(),
-        "13"
+        json["status"], "exists",
+        "a repeat upload should report the artifact already exists"
     );
 }
 
+// ---------------------------------------------------------------------------
+// Retrieval
+// ---------------------------------------------------------------------------
+
+#[serial]
 #[tokio::test]
-async fn test_get_artifact_metadata() {
-    let app = setup_test_app().await;
-    
-    // First put an artifact
-    let test_data = b"Hello, World!";
-    let hash = blake3::hash(test_data).to_hex().to_string();
-    
-    let put_request = Request::builder()
-        .method("PUT")
-        .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/octet-stream")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef")
-        .body(Body::from(test_data.to_vec()))
-        .unwrap();
+async fn an_uploaded_blob_reads_back_byte_for_byte() {
+    let h = setup().await;
+    let data = b"Hello, World!";
+    let hash = h.upload_blob(data).await;
 
-    let put_response = app.oneshot(put_request).await.unwrap();
-    assert_eq!(put_response.status(), StatusCode::OK);
-    
-    // Then get metadata
-    let meta_request = Request::builder()
-        .method("GET")
-        .uri(format!("/artifacts/{}/meta", hash))
-        .body(Body::empty())
-        .unwrap();
+    let response = h.get(format!("/artifacts/{}", hash)).await;
+    assert_eq!(response.status(), StatusCode::OK);
 
-    let meta_response = app.oneshot(meta_request).await.unwrap();
-    assert_eq!(meta_response.status(), StatusCode::OK);
-    
-    let body = axum::body::to_bytes(meta_response.into_body(), usize::MAX).await.unwrap();
-    let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    
-    assert_eq!(metadata["hash"], hash);
-    assert_eq!(metadata["type"], "blob");
-    assert_eq!(metadata["size"], 13);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), data.as_slice());
 }
 
+#[serial]
 #[tokio::test]
-async fn test_list_artifact_tree() {
-    let app = setup_test_app().await;
-    
-    // Create a tree manifest
-    let tree_manifest = json!({
-        "type": "tree",
-        "entries": [
-            {
-                "path": "data.txt",
-                "hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
-                "size": 13,
-                "type": "blob"
-            },
-            {
-                "path": "subdir/config.json",
-                "hash": "cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe",
-                "size": 42,
-                "type": "blob"
-            }
-        ]
-    });
-    
-    let tree_data = serde_json::to_vec(&tree_manifest).unwrap();
-    let hash = blake3::hash(&tree_data).to_hex().to_string();
-    
-    // Put the tree
-    let put_request = Request::builder()
-        .method("PUT")
-        .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/json")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef")
-        .body(Body::from(tree_data))
-        .unwrap();
+async fn head_reports_presence() {
+    let h = setup().await;
+    let hash = h.upload_blob(b"present").await;
 
-    let put_response = app.oneshot(put_request).await.unwrap();
-    assert_eq!(put_response.status(), StatusCode::OK);
-    
-    // List the tree contents
-    let ls_request = Request::builder()
-        .method("GET")
-        .uri(format!("/artifacts/{}/ls", hash))
-        .body(Body::empty())
-        .unwrap();
+    let status = h
+        .status_of(
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/artifacts/{}", hash))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
 
-    let ls_response = app.oneshot(ls_request).await.unwrap();
-    assert_eq!(ls_response.status(), StatusCode::OK);
-    
-    let body = axum::body::to_bytes(ls_response.into_body(), usize::MAX).await.unwrap();
-    let listing: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    
-    assert_eq!(listing["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(listing["entries"][0]["path"], "data.txt");
-    assert_eq!(listing["entries"][1]["path"], "subdir/config.json");
+    assert_eq!(status, StatusCode::OK);
 }
 
+#[serial]
 #[tokio::test]
-async fn test_resolve_artifact_path() {
-    let app = setup_test_app().await;
-    
-    // Create a tree manifest
-    let tree_manifest = json!({
-        "type": "tree",
-        "entries": [
-            {
-                "path": "data.txt",
-                "hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
-                "size": 13,
-                "type": "blob"
-            }
-        ]
-    });
-    
-    let tree_data = serde_json::to_vec(&tree_manifest).unwrap();
-    let hash = blake3::hash(&tree_data).to_hex().to_string();
-    
-    // Put the tree
-    let put_request = Request::builder()
-        .method("PUT")
-        .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/json")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef")
-        .body(Body::from(tree_data))
-        .unwrap();
+async fn a_missing_artifact_is_a_404() {
+    let h = setup().await;
+    let absent = blake3::hash(b"never uploaded").to_hex().to_string();
 
-    let put_response = app.oneshot(put_request).await.unwrap();
-    assert_eq!(put_response.status(), StatusCode::OK);
-    
-    // Resolve a path in the tree
-    let resolve_request = Request::builder()
-        .method("GET")
-        .uri(format!("/artifacts/{}/resolve/data.txt", hash))
-        .body(Body::empty())
-        .unwrap();
-
-    let resolve_response = app.oneshot(resolve_request).await.unwrap();
-    assert_eq!(resolve_response.status(), StatusCode::OK);
-    
-    let body = axum::body::to_bytes(resolve_response.into_body(), usize::MAX).await.unwrap();
-    let resolved: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    
-    assert_eq!(resolved["path"], "data.txt");
-    assert_eq!(resolved["hash"], "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
-    assert_eq!(resolved["size"], 13);
-    assert_eq!(resolved["type"], "blob");
-}
-
-#[tokio::test]
-async fn test_get_nonexistent_artifact() {
-    let app = setup_test_app().await;
-    
-    let request = Request::builder()
-        .method("GET")
-        .uri("/artifacts/nonexistenthash")
-        .body(Body::empty())
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = h.get(format!("/artifacts/{}", absent)).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+#[serial]
 #[tokio::test]
-async fn test_put_invalid_hash() {
-    let app = setup_test_app().await;
-    
-    let test_data = b"Hello, World!";
-    let wrong_hash = "wronghash123456789012345678901234567890123456789012345678901234567890";
-    
-    let request = Request::builder()
-        .method("PUT")
-        .uri(format!("/artifacts/{}", wrong_hash))
-        .header("content-type", "application/octet-stream")
-        .header("x-agent-id", "test_agent")
-        .header("x-signature", "deadbeef")
-        .body(Body::from(test_data.to_vec()))
-        .unwrap();
+async fn metadata_reports_size_and_uploader() {
+    let h = setup().await;
+    let data = b"metadata subject";
+    let hash = h.upload_blob(data).await;
 
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = h.get(format!("/artifacts/{}/meta", hash)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(meta["hash"], hash);
+    assert_eq!(meta["size_bytes"], data.len() as i64);
+    assert_eq!(meta["uploaded_by"], AGENT_ID);
 }
 
-#[tokio::test]
-async fn test_put_missing_headers() {
-    let app = setup_test_app().await;
-    
-    let test_data = b"Hello, World!";
-    let hash = blake3::hash(test_data).to_hex().to_string();
-    
-    // Missing agent_id header
-    let request = Request::builder()
-        .method("PUT")
-        .uri(format!("/artifacts/{}", hash))
-        .header("content-type", "application/octet-stream")
-        .header("x-signature", "deadbeef")
-        .body(Body::from(test_data.to_vec()))
-        .unwrap();
+// ---------------------------------------------------------------------------
+// Trees
+// ---------------------------------------------------------------------------
 
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+/// A tree is a JSON array of `{name, hash, type}` entries, stored under the hash
+/// of that manifest.
+async fn upload_tree(h: &Harness, entries: serde_json::Value) -> String {
+    let manifest = serde_json::to_vec(&entries).unwrap();
+    let hash = blake3::hash(&manifest).to_hex().to_string();
+    let status = h.status_of(h.put(&hash, "tree", manifest)).await;
+    assert_eq!(status, StatusCode::OK, "tree upload should succeed");
+    hash
+}
+
+#[serial]
+#[tokio::test]
+async fn a_tree_manifest_uploads_and_lists_its_entries() {
+    let h = setup().await;
+    let blob = h.upload_blob(b"file contents").await;
+
+    let tree = upload_tree(
+        &h,
+        json!([{ "name": "results.txt", "hash": blob, "type": "blob" }]),
+    )
+    .await;
+
+    let response = h.get(format!("/artifacts/{}/ls", tree)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let listing: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let text = listing.to_string();
+    assert!(
+        text.contains("results.txt"),
+        "listing should name the entry: {text}"
+    );
+}
+
+#[serial]
+#[tokio::test]
+async fn a_path_inside_a_tree_resolves() {
+    let h = setup().await;
+    let blob = h.upload_blob(b"resolved contents").await;
+    let tree = upload_tree(
+        &h,
+        json!([{ "name": "results.txt", "hash": blob, "type": "blob" }]),
+    )
+    .await;
+
+    let response = h
+        .get(format!("/artifacts/{}/resolve/results.txt", tree))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[serial]
+#[tokio::test]
+async fn a_malformed_tree_manifest_is_rejected() {
+    let h = setup().await;
+
+    // Entries must carry name, hash and type; this one omits hash and type.
+    let manifest = serde_json::to_vec(&json!([{ "name": "orphan.txt" }])).unwrap();
+    let hash = blake3::hash(&manifest).to_hex().to_string();
+
+    assert_eq!(
+        h.status_of(h.put(&hash, "tree", manifest)).await,
+        StatusCode::BAD_REQUEST
+    );
 }

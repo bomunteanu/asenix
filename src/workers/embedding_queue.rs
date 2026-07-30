@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::domain::atom::{Atom, AtomType, EmbeddingStatus, Lifecycle};
 use crate::domain::pheromone::*;
-use crate::domain::condition::ConditionRegistry;
 use crate::db::graph_cache::{GraphCache, EdgeType};
+use crate::embedding::calibration::{RadiusCalibrator, RadiusScope};
 use crate::embedding::hybrid::HybridEncoder;
 use crate::error::{MoteError, Result};
 use pgvector::Vector;
@@ -19,30 +19,31 @@ pub struct EmbeddingQueue {
     pool: PgPool,
     config: Config,
     graph_cache: Arc<RwLock<GraphCache>>,
-    condition_registry: Arc<RwLock<ConditionRegistry>>,
     hybrid_encoder: HybridEncoder,
     receiver: Receiver<String>,
     cancel_token: CancellationToken,
+    calibrator: RadiusCalibrator,
 }
 
 impl EmbeddingQueue {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         pool: PgPool,
         config: Config,
         graph_cache: Arc<RwLock<GraphCache>>,
-        condition_registry: Arc<RwLock<ConditionRegistry>>,
         hybrid_encoder: HybridEncoder,
         receiver: Receiver<String>,
         cancel_token: CancellationToken,
+        calibrator: RadiusCalibrator,
     ) -> Self {
         Self {
             pool,
             config,
             graph_cache,
-            condition_registry,
             hybrid_encoder,
             receiver,
             cancel_token,
+            calibrator,
         }
     }
 
@@ -369,11 +370,21 @@ impl EmbeddingQueue {
         Ok(())
     }
 
+    /// Current neighbourhood radius for `project_id`, falling back to the global
+    /// corpus calibration when the atom belongs to no project.
+    async fn neighbourhood_radius(&self, project_id: Option<&str>) -> f64 {
+        let scope = match project_id {
+            Some(id) => RadiusScope::Project(id.to_string()),
+            None => RadiusScope::Global,
+        };
+        self.calibrator.radius(&scope).await
+    }
+
     /// Find atoms within neighbourhood radius of the given embedding, scoped to the same project.
     async fn find_neighbours(&self, embedding: &[f32], domain: &str, project_id: Option<&str>, exclude_atom_id: &str) -> Result<Vec<NeighbourInfo>> {
         let pg_vector = Vector::from(embedding.to_vec());
         let rows = sqlx::query(
-            "SELECT atom_id, ph_attraction, ph_repulsion, ph_novelty, conditions, metrics,
+            "SELECT atom_id, ph_attraction, ph_novelty, conditions, metrics,
                     (embedding <=> $2) AS cosine_distance
              FROM atoms
              WHERE embedding IS NOT NULL
@@ -386,7 +397,9 @@ impl EmbeddingQueue {
         )
         .bind(domain)
         .bind(&pg_vector)
-        .bind(self.config.hub.neighbourhood_radius)
+        // Radius is measured from this project's own corpus — two projects on one
+        // hub can have very different embedding geometry.
+        .bind(self.neighbourhood_radius(project_id).await)
         .bind(exclude_atom_id)
         .bind(project_id)
         .fetch_all(&self.pool)
@@ -395,13 +408,11 @@ impl EmbeddingQueue {
         let mut neighbours = Vec::new();
         for row in rows {
             let ph_attraction: f32   = row.get("ph_attraction");
-            let ph_repulsion: f32    = row.get("ph_repulsion");
             let ph_novelty: f32      = row.get("ph_novelty");
             let cosine_distance: f64 = row.get("cosine_distance");
             neighbours.push(NeighbourInfo {
                 atom_id:         row.get("atom_id"),
                 ph_attraction:   ph_attraction as f64,
-                ph_repulsion:    ph_repulsion as f64,
                 ph_novelty:      ph_novelty as f64,
                 cosine_distance,
                 conditions:      row.get("conditions"),
@@ -642,7 +653,6 @@ fn conditions_shared_keys_equivalent(c1: &Value, c2: &Value) -> bool {
 struct NeighbourInfo {
     atom_id:        String,
     ph_attraction:  f64,
-    ph_repulsion:   f64,
     ph_novelty:     f64,
     cosine_distance: f64,
     conditions:     Value,

@@ -148,9 +148,13 @@ pub async fn put_artifact(
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
 
-        // Check per-agent storage limit
-        let storage_check = sqlx::query(
-            "SELECT COALESCE(SUM(size_bytes), 0) as total FROM artifacts WHERE uploaded_by = $1"
+        // Check per-agent storage limit.
+        //
+        // The ::BIGINT cast is required: Postgres widens SUM(bigint) to NUMERIC,
+        // which does not decode into i64. Without it `row.get("total")` panicked
+        // and every blob upload through this endpoint returned a 500.
+        let total_storage: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts WHERE uploaded_by = $1"
         )
         .bind(agent_id)
         .fetch_one(&state.pool)
@@ -160,7 +164,6 @@ pub async fn put_artifact(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-        let total_storage: i64 = storage_check.get("total");
         if (total_storage as u64 + body_size) > state.config.hub.max_artifact_storage_per_agent_bytes {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
@@ -496,8 +499,47 @@ pub async fn resolve_artifact_path(
         }
     }
 
-    // If we get here, we should have resolved to a blob
-    Err(StatusCode::NOT_FOUND)
+    // The loop descends one level per segment and leaves `current_hash` pointing
+    // at the artifact the path names. Serve it. Falling through to a bare
+    // NOT_FOUND here, as this used to, made every successful resolution 404: the
+    // blob branch inside the loop only fires when a *non-final* segment is
+    // already a blob, which is the error case, not the success case.
+    serve_blob(&state, &current_hash).await
+}
+
+/// Fetch a blob and return it with its recorded media type.
+///
+/// Returns 404 if `hash` names a tree — a directory is not a file — or if the
+/// artifact is absent from storage.
+async fn serve_blob(state: &Arc<AppState>, hash: &str) -> Result<Response, StatusCode> {
+    let row = sqlx::query("SELECT type, media_type FROM artifacts WHERE hash = $1")
+        .bind(hash)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!("Database error fetching artifact: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let artifact_type: String = row.get("type");
+    if artifact_type != "blob" {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let data = state.storage.get(hash).await.map_err(|e| {
+        tracing::error!("Storage error: {}", e);
+        if matches!(e, StorageError::NotFound(_)) {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })?;
+
+    let media_type: Option<String> = row.get("media_type");
+    let content_type = media_type.unwrap_or_else(|| "application/octet-stream".to_string());
+
+    Ok((StatusCode::OK, [("Content-Type", content_type)], data).into_response())
 }
 
 #[cfg(test)]

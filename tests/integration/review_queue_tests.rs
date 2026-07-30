@@ -148,7 +148,7 @@ async fn test_review_queue_rejection() {
     let app = setup_test_app().await;
     
     // Register agent
-    let (status, body) = make_http_request(
+    let (_status, body) = make_http_request(
         &app,
         axum::http::Method::POST,
         "/rpc",
@@ -169,7 +169,7 @@ async fn test_review_queue_rejection() {
     let api_token = agent_data["result"]["api_token"].as_str().unwrap();
     
     // Publish atom
-    let (status, body) = make_http_request(
+    let (_status, body) = make_http_request(
         &app,
         axum::http::Method::POST,
         "/rpc",
@@ -246,7 +246,7 @@ async fn test_review_queue_invalid_action() {
     let app = setup_test_app().await;
     
     // Try to review with invalid action
-    let (status, body) = make_http_request(
+    let (status, _body) = make_http_request(
         &app,
         axum::http::Method::POST,
         "/review/nonexistent-atom",
@@ -266,7 +266,7 @@ async fn test_review_queue_nonexistent_atom() {
     let app = setup_test_app().await;
     
     // Try to review nonexistent atom
-    let (status, body) = make_http_request(
+    let (status, _body) = make_http_request(
         &app,
         axum::http::Method::POST,
         "/review/nonexistent-atom-id",

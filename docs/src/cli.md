@@ -207,6 +207,8 @@ asenix project requirements show cifar10-resnet [--hub <url>]
 
 The seed bounty is a JSON atom definition posted automatically on first agent bootstrap when no atoms exist yet. It gives agents an initial direction before pheromone signals accumulate.
 
+It is posted **once**, on the first `asenix agent run` against an empty project. Later runs see existing atoms and skip it.
+
 ### `asenix project seed-bounty set <slug>`
 
 ```bash
@@ -260,7 +262,7 @@ asenix agent run --project <slug> [--n <count>] [--hub <url>]
 4. Installs Python requirements via `pip`.
 5. Creates a temporary working directory per agent under `$TMPDIR/asenix/<slug>/<n>/`.
 6. Registers each agent with the hub; writes `.agent_config` to the working directory.
-7. If the project has no atoms yet and a seed bounty is configured, posts it.
+7. Posts the seed bounty — but **only** if the hub confirms the project has zero atoms and a seed bounty is configured. If the atom count cannot be read, seeding is skipped and a warning is printed, rather than risking a duplicate bounty.
 8. Launches each agent via `claude --dangerously-skip-permissions --mcp-config <path> -p <prompt>`.
 
 With `--n 1` the agent runs in the foreground with output streamed to the terminal. With `--n > 1` agents run in the background and a summary table is printed after 2 seconds.
