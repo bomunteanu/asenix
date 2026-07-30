@@ -1723,12 +1723,19 @@ async fn score_by_expected_improvement(
     let length_scale = calibrator.radius(&scope).await;
 
     // Best value observed anywhere in scope: the bar EI has to clear.
-    let incumbent: Option<f64> = sqlx::query_scalar(
-        "SELECT MAX((metrics ->> $3)::float8 * $4) FROM atoms
-         WHERE domain = $1 AND project_id IS NOT DISTINCT FROM $2
-           AND NOT retracted AND NOT archived
-           AND jsonb_typeof(metrics -> $3) = 'number'",
-    )
+    //
+    // Both metric wire shapes have to be read here. An atom published in the
+    // array shape the agent protocol documents is invisible to a plain
+    // `metrics -> key` lookup, and an invisible corpus does not raise — it
+    // returns no incumbent, which sends this whole function down the
+    // fallback path below. The surrogate arm would then silently be the
+    // pheromone arm, and the ablation would compare a mechanism against itself.
+    let incumbent: Option<f64> = sqlx::query_scalar(&format!(
+        "SELECT MAX({} * $4) FROM atoms a
+         WHERE a.domain = $1 AND a.project_id IS NOT DISTINCT FROM $2
+           AND NOT a.retracted AND NOT a.archived",
+        metric_value_sql("$3")
+    ))
     .bind(domain)
     .bind(project_id)
     .bind(&metric_key)
@@ -1749,10 +1756,12 @@ async fn score_by_expected_improvement(
         return Ok(());
     };
 
+    let neighbour_value = metric_value_sql_for("n", "$4");
+
     for atom in atoms.iter_mut() {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT (n.embedding <=> a.embedding)::float8 AS distance,
-                    (n.metrics ->> $4)::float8 * $5      AS value
+                    {value} * $5                          AS value
              FROM atoms a
              JOIN atoms n
                ON n.atom_id <> a.atom_id
@@ -1762,11 +1771,15 @@ async fn score_by_expected_improvement(
               AND n.embedding_status = 'ready'
               AND NOT n.embedding_degraded
               AND NOT n.retracted AND NOT n.archived
-              AND jsonb_typeof(n.metrics -> $4) = 'number'
+              -- Keep the metric filter in SQL. Dropping it and filtering in
+              -- Rust would let metric-less neighbours consume the LIMIT and
+              -- quietly shrink the regression's support.
+              AND {value} IS NOT NULL
              WHERE a.atom_id = $1 AND a.embedding IS NOT NULL
              ORDER BY n.embedding <=> a.embedding
              LIMIT $2",
-        )
+            value = neighbour_value
+        ))
         .bind(&atom.atom_id)
         .bind(SURROGATE_NEIGHBOURS)
         .bind(project_id)
@@ -1791,6 +1804,40 @@ async fn score_by_expected_improvement(
     }
 
     Ok(())
+}
+
+/// SQL that reads one metric out of an atom's `metrics` column in either wire
+/// shape, for the table aliased `alias`.
+///
+/// `{"accuracy": 0.99}` is a plain key lookup. The array shape the agent
+/// protocol documents — `[{"name": "accuracy", "value": 0.99}]` — is not: on a
+/// jsonb array, `metrics -> 'accuracy'` yields NULL rather than raising, so a
+/// reader that only knows the object shape sees a corpus of array-format atoms
+/// as a corpus with no metrics at all.
+///
+/// `key_param` is the bind placeholder holding the metric name, e.g. `"$4"`.
+/// It is a caller-supplied literal placeholder, never user input.
+fn metric_value_sql_for(alias: &str, key_param: &str) -> String {
+    format!(
+        "CASE jsonb_typeof({alias}.metrics)
+             WHEN 'object' THEN
+                 CASE WHEN jsonb_typeof({alias}.metrics -> {key}) = 'number'
+                      THEN ({alias}.metrics ->> {key})::float8 END
+             WHEN 'array' THEN (
+                 SELECT (e ->> 'value')::float8
+                 FROM jsonb_array_elements({alias}.metrics) e
+                 WHERE e ->> 'name' = {key}
+                   AND jsonb_typeof(e -> 'value') = 'number'
+                 LIMIT 1)
+         END",
+        alias = alias,
+        key = key_param
+    )
+}
+
+/// The same expression for an unaliased `atoms a`.
+fn metric_value_sql(key_param: &str) -> String {
+    metric_value_sql_for("a", key_param)
 }
 
 /// How many measured neighbours the surrogate regresses over.

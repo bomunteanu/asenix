@@ -125,38 +125,72 @@ pub fn extract_metric_value(metrics: &Value, metric_name: &str) -> Option<f64> {
         .as_f64()
 }
 
-/// Extract metric value from array-format metrics: [{name, value, direction}, ...]
-/// This is the wire format used by publish_atoms.
+/// Extract a metric value, accepting either wire shape.
+///
+/// Two shapes are in circulation and both have to work here. The agent protocol
+/// in `templates/` documents the array form
+/// `[{"name": "accuracy", "value": 0.99, "direction": "maximize"}]`; the tests
+/// and several older callers use the object form `{"accuracy": 0.99}`.
+///
+/// Accepting only one of them is not a neutral choice. The attraction engine
+/// reads metrics through these helpers while `get_project_progress` reads them
+/// through SQL, so a format either side does not understand does not error — it
+/// silently reports "this atom has no metrics". Under the object form that made
+/// `ph_attraction` exactly zero for every atom in the corpus, which drives the
+/// whole suggestion score to zero and reduces the pheromone arm of the ablation
+/// to an arbitrary tie-break. Both readers accept both shapes, the same
+/// resolution already applied to the two artifact-tree manifest shapes.
 pub fn extract_array_metric_value(metrics: &Value, metric_name: &str) -> Option<f64> {
-    let arr = metrics.as_array()?;
-    for m in arr {
-        if m.get("name")?.as_str()? == metric_name {
-            return m.get("value")?.as_f64();
+    if let Some(arr) = metrics.as_array() {
+        for m in arr {
+            if m.get("name")?.as_str()? == metric_name {
+                return m.get("value")?.as_f64();
+            }
         }
+        return None;
     }
-    None
+    extract_metric_value(metrics, metric_name)
 }
 
-/// Check if metric direction is "higher_better" from array-format metrics.
+/// Check if metric direction is "higher_better", accepting either wire shape.
 pub fn is_array_metric_higher_better(metrics: &Value, metric_name: &str) -> bool {
-    let Some(arr) = metrics.as_array() else { return true; };
+    let Some(arr) = metrics.as_array() else {
+        return is_higher_better(metrics, metric_name);
+    };
     for m in arr {
         if m.get("name").and_then(|n| n.as_str()) == Some(metric_name) {
             return m.get("direction")
                 .and_then(|d| d.as_str())
-                .map(|d| d != "lower_better")
+                // "minimize" is what the agent protocol documents; "lower_better"
+                // is the older spelling. Both mean the same thing, and reading
+                // only one of them silently inverts the objective.
+                .map(|d| d != "lower_better" && d != "minimize" && d != "lower")
                 .unwrap_or(true);
         }
     }
     true
 }
 
-/// List all metric names from array-format metrics.
+/// List all metric names, accepting either wire shape.
 pub fn array_metric_names(metrics: &Value) -> Vec<String> {
-    let Some(arr) = metrics.as_array() else { return vec![] };
-    arr.iter()
-        .filter_map(|m| m.get("name")?.as_str().map(|s| s.to_string()))
-        .collect()
+    if let Some(arr) = metrics.as_array() {
+        return arr
+            .iter()
+            .filter_map(|m| m.get("name")?.as_str().map(|s| s.to_string()))
+            .collect();
+    }
+    // Object form. `<name>_direction` siblings are direction annotations read by
+    // `is_higher_better`, not metrics of their own, and must not be returned as
+    // names — doing so would have the attraction engine compare direction
+    // strings as if they were measurements.
+    match metrics.as_object() {
+        Some(map) => map
+            .iter()
+            .filter(|(k, v)| v.is_number() && !k.ends_with("_direction"))
+            .map(|(k, _)| k.clone())
+            .collect(),
+        None => vec![],
+    }
 }
 
 /// Check if metric direction is "higher_better" from JSON metrics object

@@ -1076,8 +1076,25 @@ fn register_one_agent(
     n: usize,
     hostname: &str,
 ) -> Result<config::AgentCred> {
+    register_one_agent_as(api_client, hub, domain, n, hostname, None)
+}
+
+/// Register one agent, optionally as the hub owner.
+///
+/// Returns the error rather than exiting. A sweep that has already paid for
+/// several cells must not lose them because registration number six was
+/// refused; the caller is in a position to record what it has and stop
+/// cleanly, and this function is not.
+fn register_one_agent_as(
+    api_client: &client::AsenixClient,
+    hub: &str,
+    domain: &str,
+    n: usize,
+    hostname: &str,
+    owner_token: Option<&str>,
+) -> Result<config::AgentCred> {
     let name = format!("{}-{}-agent-{}", hostname, domain, n);
-    match api_client.register_simple(&name) {
+    match api_client.register_simple_as(&name, owner_token) {
         Ok(reg) => {
             let cred = config::AgentCred {
                 agent_id: reg.agent_id,
@@ -1092,7 +1109,7 @@ fn register_one_agent(
         Err(e) => {
             display::error(&format!("Failed to register agent {}: {}", n, e));
             display::hint("Check hub is reachable: `asenix status`");
-            std::process::exit(1);
+            Err(e)
         }
     }
 }

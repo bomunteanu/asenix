@@ -126,10 +126,114 @@ cargo test --test integration → 148 passed
 A pristine database applies all 19 migrations through `sqlx::migrate!`, the
 self-check passes, and the hub boots.
 
-**Not done:** the sweep has not been *run*. It needs `claude` in `PATH` and a
-real budget over hours. The harness is validated end-to-end (dry run against a
-live hub; plot verified on synthetic data in the exact emitted schema), but the
-chart itself is still waiting on a real run.
+**Superseded — the sweep has now been run.** See the next section and
+`SWEEP-RESULTS.md`.
+
+---
+
+## 2026-07-30 (later) — the sweep was run
+
+Full write-up in `SWEEP-RESULTS.md`. Summary.
+
+### Three defects that each made the sweep unable to measure its own question
+
+**The metric column had two incompatible readers.** The agent protocol in
+`templates/` documents `metrics` as an array of `{name, value, direction}`;
+`get_project_progress` and the surrogate arm's SQL read it as an object,
+`{"accuracy": 0.99}`. On a jsonb array `metrics -> 'accuracy'` is NULL rather
+than an error, so each reader silently saw "no metrics" for the other's shape.
+Measured on one identical 48-atom corpus:
+
+| metrics shape | `best_metric` | `ph_attraction` |
+|---|---|---|
+| array (documented) | `None` | 3.20 avg |
+| object (used by tests) | 0.9818 | **0.0000, all 48/48** |
+
+No shape worked for both. Follow the documented protocol and the sweep's output
+curve has no y-values; use the other and `ph_attraction` is identically zero,
+which drives the whole suggestion score to zero and makes the pheromone arm an
+arbitrary tie-break. The surrogate arm was reading the objective through the
+same lookup, found no incumbent, and silently fell back to pheromone scores —
+so that arm was the treatment arm compared against itself.
+
+It survived 492 tests because `survey_mode_tests::insert_measured_atom`
+hardcodes `ph_attraction = 1.0`, so the worker that derives it from metrics is
+never in the loop. Every reader now accepts both shapes; six tests added.
+
+**Registration was capped below what a sweep needs.** `POST /register` allows 5
+per IP per hour; the sweep registers one agent per agent per episode, so
+`--arms a,b,c --seeds 5` asks for hundreds and dies on the sixth — and
+`register_one_agent` called `std::process::exit(1)`, discarding cells already
+paid for. A valid owner JWT now bypasses the limiter (anonymous callers still
+capped; a forged token still capped), and failure returns an error instead of
+killing the process. Noted in passing: `/rpc` `register` reaches the same code
+with no limiter at all.
+
+**A failed agent looked free.** `claude` reports `total_cost_usd: 0` alongside
+`is_error: true`; `accumulate_cost` took that as an observed zero, defeating
+the estimate-charging that exists to stop a crash-looping cell. Eight dead
+episodes recorded as a full cell at `$0.00`. Errored results are no longer
+observed cost, and a cell whose every agent fails now stops.
+
+### Calibration has a third state
+
+Radius calibration on a realistic corpus landed *below* the minimum clamp and
+reported `clamped`, not `measured` — the opposite failure to the one the
+calibration work was written for. `/health` exposes
+`neighbourhood_radius_source`, so it is visible, but `clamped` at the floor
+reads as healthy and nothing warns. Not addressed.
+
+### What the run found
+
+No LLM ran: this machine authenticates through a host-held OAuth session with
+no credential a `claude -p` subprocess can read, so all 8 agents in the first
+attempt failed on "Not logged in" (spend: $0.00). The sweep was then run
+against `scripts/scripted_agent.py`, a fixed local-search policy behind the
+same interface — **a simulated colony, not a language model**. It holds no
+state across episodes, so the hub is the only thing that can carry a result
+from one episode to the next.
+
+12 cells × 10 episodes, twice, 0 agent failures. Pooled, 6 cells per arm:
+
+| arm | best @ common spend | episodes to ≥0.95 |
+|---|---|---|
+| surrogate | 0.9889 (sd 0.000) | 3.7 (6/6 cells) |
+| random | 0.9815 (sd 0.012) | 4.8 (6/6) |
+| pheromone | 0.9222 (sd 0.163) | 6.8 (5/6) |
+| independent | 0.6037 (sd 0.083) | never (0/6) |
+
+Coordination is worth a great deal: any arm that sees other episodes' atoms
+lands at 0.92–0.99, the one that cannot lands at 0.60 and never reaches 0.95 in
+twelve tries (t = 4.3 to 11.3). The hand-scaled pheromone ranking is not
+earning its place — no better than an unranked uniform sample on either metric,
+significantly slower than the surrogate to reach the bar (t = 4.22), and the
+only arm with a cell that failed to converge. The surrogate arm, added last
+commit specifically so the sweep could judge it, wins on this task.
+
+Caveats that matter: one synthetic task, one scripted policy, no language
+model, 6 cells per arm. Also, the pheromone score weights *novelty* upward
+while the protocol tells agents to build on what they are shown — the hub ranks
+partly for exploration and the protocol asks for exploitation, and an
+exploit-only scripted policy makes that mismatch maximally visible.
+
+### Added
+
+- `templates/spiral/` — pure-stdlib task, 0.07–4.8s per experiment against
+  MNIST's 1–3 minutes, so a fixed budget buys an order of magnitude more
+  episodes. No torch or pip needed.
+- `scripts/arm_discrimination.py` — zero-cost check that the arms differ.
+- `scripts/scripted_agent.py` — the `claude -p` stand-in.
+- `scripts/summarise_sweep.py` — per-cell detail and Welch t behind
+  `plot_sweep.py`'s arm means; pools multiple runs.
+
+```
+cargo test --lib              →  87 passed
+cargo test --test unit        → 209 passed
+cargo test --bin asenix       →  56 passed
+cargo test --test integration → 148 passed
+                              ─────────────
+                               500 passed, 0 failed     (clippy clean)
+```
 
 ---
 

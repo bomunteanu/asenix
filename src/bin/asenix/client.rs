@@ -190,19 +190,27 @@ impl AsenixClient {
         Ok(())
     }
 
-    /// Register an agent via the simple REST endpoint (no Ed25519).
-    pub fn register_simple(&self, name: &str) -> Result<RegisterResponse> {
+    /// Register an agent via the simple REST endpoint (no Ed25519),
+    /// optionally as the hub owner.
+    ///
+    /// Anonymous registration is capped at 5 per IP per hour. A sweep needs one
+    /// agent per agent per episode — far past that within minutes — so it
+    /// passes its owner token here and is not counted against the cap.
+    pub fn register_simple_as(
+        &self,
+        name: &str,
+        owner_token: Option<&str>,
+    ) -> Result<RegisterResponse> {
         #[derive(Serialize)]
         struct Req<'a> {
             agent_name: &'a str,
         }
         let url = format!("{}/register", self.hub);
-        let resp = self
-            .client
-            .post(&url)
-            .json(&Req { agent_name: name })
-            .send()
-            .context("cannot reach hub")?;
+        let mut req = self.client.post(&url).json(&Req { agent_name: name });
+        if let Some(token) = owner_token {
+            req = req.header(AUTHORIZATION, format!("Bearer {}", token));
+        }
+        let resp = req.send().context("cannot reach hub")?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();

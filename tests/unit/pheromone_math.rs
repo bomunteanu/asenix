@@ -3,7 +3,7 @@
 //! Tests attraction boost calculation, novelty calculation, and contradiction effects
 //! on pheromone components with defined deltas, caps, and normalizations.
 
-use asenix::domain::pheromone::{attraction_boost, novelty, disagreement, decay_attraction, metrics_contradict, extract_metric_value, is_higher_better, suggestion_score};
+use asenix::domain::pheromone::{attraction_boost, novelty, disagreement, decay_attraction, metrics_contradict, extract_metric_value, is_higher_better, suggestion_score, array_metric_names, extract_array_metric_value, is_array_metric_higher_better};
 use serde_json::json;
 
 #[test]
@@ -137,4 +137,63 @@ fn test_suggestion_score_claim_dampening_ordering() {
     let atom_a = suggestion_score(10.0, 0.0, 0.5, 0.0, 5); // 10 * 0.5 / 6 ≈ 0.833
     let atom_b = suggestion_score(3.0, 0.0, 0.5, 0.0, 0);  // 3 * 0.5 / 1  = 1.5
     assert!(atom_b > atom_a);
+}
+// ── Metric wire shapes ────────────────────────────────────────────────────────
+//
+// Two shapes are in circulation: the array form the agent protocol in
+// `templates/` documents, and the object form the rest of the tests use. The
+// attraction engine reads metrics through these helpers, and a shape it does
+// not understand does not raise — it reports "no metrics", which silently sets
+// `ph_attraction` to zero for the whole corpus and collapses every suggestion
+// score to zero with it. Measured on a 48-atom corpus before the fix: 48/48
+// atoms at attraction 0.0 under the object form. Both shapes must work.
+
+#[test]
+fn array_metrics_are_read() {
+    let m = json!([
+        {"name": "val_accuracy", "value": 0.9889, "direction": "maximize"},
+        {"name": "val_loss",     "value": 0.0421, "direction": "minimize"},
+    ]);
+    assert_eq!(extract_array_metric_value(&m, "val_accuracy"), Some(0.9889));
+    assert_eq!(extract_array_metric_value(&m, "absent"), None);
+    assert!(is_array_metric_higher_better(&m, "val_accuracy"));
+    assert!(!is_array_metric_higher_better(&m, "val_loss"));
+    let mut names = array_metric_names(&m);
+    names.sort();
+    assert_eq!(names, vec!["val_accuracy", "val_loss"]);
+}
+
+#[test]
+fn object_metrics_are_read_by_the_same_helpers() {
+    let m = json!({"val_accuracy": 0.9889, "val_loss": 0.0421});
+    assert_eq!(extract_array_metric_value(&m, "val_accuracy"), Some(0.9889));
+    assert_eq!(extract_array_metric_value(&m, "absent"), None);
+    let mut names = array_metric_names(&m);
+    names.sort();
+    assert_eq!(names, vec!["val_accuracy", "val_loss"]);
+}
+
+#[test]
+fn object_metric_names_exclude_direction_annotations() {
+    // `<name>_direction` is an annotation read by `is_higher_better`, not a
+    // measurement. Returning it as a metric name would have the attraction
+    // engine compare direction strings as if they were numbers.
+    let m = json!({"val_accuracy": 0.98, "val_accuracy_direction": "higher", "notes": "hi"});
+    assert_eq!(array_metric_names(&m), vec!["val_accuracy"]);
+}
+
+#[test]
+fn minimize_is_understood_as_lower_better() {
+    // The agent protocol writes "minimize"; older callers write "lower_better".
+    // Reading only one of them silently inverts the objective.
+    let m = json!([{"name": "val_loss", "value": 0.04, "direction": "minimize"}]);
+    assert!(!is_array_metric_higher_better(&m, "val_loss"));
+    let m2 = json!([{"name": "val_loss", "value": 0.04, "direction": "lower_better"}]);
+    assert!(!is_array_metric_higher_better(&m2, "val_loss"));
+}
+
+#[test]
+fn absent_metrics_yield_no_names() {
+    assert!(array_metric_names(&json!(null)).is_empty());
+    assert!(array_metric_names(&json!("not metrics")).is_empty());
 }

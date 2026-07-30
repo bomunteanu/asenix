@@ -1,7 +1,7 @@
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Json,
 };
 use serde::Deserialize;
@@ -457,14 +457,35 @@ pub struct RegisterBody {
     pub agent_name: Option<String>,
 }
 
-/// Unauthenticated self-registration. Rate-limited to 5 per IP per hour.
+/// Self-registration. Anonymous callers get 5 per IP per hour; a caller
+/// presenting a valid owner JWT is not rate-limited.
+///
+/// The limiter exists to stop an anonymous stranger filling the agents table,
+/// and a hub owner is not that. Applying it to them anyway is what makes
+/// `asenix sweep` unrunnable: it registers a fresh agent for every agent of
+/// every episode, so the documented invocation — three arms, five seeds — asks
+/// for hundreds, dies on the sixth, and `register_one_agent` exits the process
+/// on failure, discarding the cells already paid for.
+///
+/// Note also that the `/rpc` "register" method reaches the same code with no
+/// limiter in front of it at all, so this cap was never a real barrier to
+/// anyone willing to use the other endpoint.
 pub async fn register_agent(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: Option<Json<RegisterBody>>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // 5 registrations per IP per hour
-    if !state.reg_rate_limiter.check(addr.ip(), 5, 3600) {
+    let owner = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            let secret = std::env::var("OWNER_SECRET").unwrap_or_default();
+            !secret.is_empty() && crate::api::auth::verify_owner_jwt(token, &secret)
+        });
+
+    if !owner && !state.reg_rate_limiter.check(addr.ip(), 5, 3600) {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({"error": "Registration rate limit exceeded (5/hour per IP). Retry later."})),

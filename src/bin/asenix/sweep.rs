@@ -320,7 +320,7 @@ fn run_cell(
         let started = std::time::Instant::now();
 
         let (cost, failures) = run_episode(
-            api, hub, &project_id, &slug, arm, seed, episode, agents, out_dir,
+            api, token, hub, &project_id, &slug, arm, seed, episode, agents, out_dir,
         )?;
 
         // An episode whose cost we could not observe is charged at the average
@@ -386,6 +386,22 @@ fn run_cell(
                 String::new()
             }
         );
+
+        // Every agent failing is a configuration problem — no credentials, no
+        // `claude` on PATH, an unreachable hub — not a run that happened to go
+        // badly. Retrying it for the rest of the budget produces nine more
+        // identical rows and delays the error the operator needs to see.
+        if failures == agents {
+            display::error(&format!(
+                "{}: all {} agent(s) failed in episode {} — stopping this cell. \
+                 Check the logs under {}",
+                slug,
+                agents,
+                episode,
+                out_dir.join("logs").join(&slug).display()
+            ));
+            break;
+        }
 
         // A cell that starts producing degraded atoms mid-run is contaminated
         // from that point on. Stop rather than keep paying for rows that will
@@ -483,6 +499,7 @@ fn provision_cell(
 #[allow(clippy::too_many_arguments)]
 fn run_episode(
     api: &AsenixClient,
+    token: &str,
     hub: &str,
     project_id: &str,
     slug: &str,
@@ -507,7 +524,9 @@ fn run_episode(
 
     for agent_idx in 0..agents {
         let agent_n = config::next_agent_n_for_domain(&hostname, slug);
-        let cred = crate::register_one_agent(api, hub, slug, agent_n, &hostname)?;
+        let cred = crate::register_one_agent_as(
+            api, hub, slug, agent_n, &hostname, Some(token),
+        )?;
 
         let workdir = config::workdir_path(slug, agent_n);
         std::fs::create_dir_all(&workdir)?;
@@ -621,6 +640,18 @@ fn run_episode(
 /// would double-count.
 fn accumulate_cost(cost: &mut EpisodeCost, v: &serde_json::Value) {
     if v["type"].as_str() != Some("result") {
+        return;
+    }
+
+    // A failed invocation reports `total_cost_usd: 0` alongside
+    // `is_error: true`, and that zero is not a measurement — it is the absence
+    // of one. Counting it as observed defeats the estimate-charging below: an
+    // agent that dies immediately every time then costs a provable nothing, so
+    // the cell runs to its episode ceiling reporting `$0.00 / $0.75` and the
+    // results file records a full cell that never ran. Observed live: eight
+    // agents failing on "Not logged in", eight episodes, zero dollars, no
+    // warning.
+    if v["is_error"].as_bool().unwrap_or(false) {
         return;
     }
 
@@ -775,5 +806,46 @@ mod tests {
         accumulate_cost(&mut cost, &json!({"type": "tool_use"}));
         assert!(!cost.cost_observed);
         assert_eq!(cost.usd, 0.0);
+    }
+
+    #[test]
+    fn a_failed_result_event_is_not_observed_cost() {
+        // The shape a real failure takes: `claude` exits reporting an error and
+        // a total_cost_usd of 0. That zero is the absence of a measurement, not
+        // a measurement of zero. Treating it as observed lets a cell whose every
+        // agent dies immediately run to its episode ceiling at "$0.00 spent" and
+        // record a full set of rows for a cell that never ran.
+        let mut cost = EpisodeCost::default();
+        accumulate_cost(
+            &mut cost,
+            &json!({
+                "type": "result",
+                "is_error": true,
+                "terminal_reason": "api_error",
+                "total_cost_usd": 0,
+                "result": "Not logged in \u{b7} Please run /login",
+            }),
+        );
+        assert!(!cost.cost_observed, "a failed agent has unknown spend, not zero");
+        assert_eq!(cost.usd, 0.0);
+    }
+
+    #[test]
+    fn a_successful_result_event_is_still_observed() {
+        let mut cost = EpisodeCost::default();
+        accumulate_cost(
+            &mut cost,
+            &json!({"type": "result", "is_error": false, "total_cost_usd": 0.17}),
+        );
+        assert!(cost.cost_observed);
+        assert!((cost.usd - 0.17).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_genuinely_free_success_is_observed_as_zero() {
+        // Absent `is_error`, a zero is taken at face value.
+        let mut cost = EpisodeCost::default();
+        accumulate_cost(&mut cost, &json!({"type": "result", "total_cost_usd": 0.0}));
+        assert!(cost.cost_observed);
     }
 }

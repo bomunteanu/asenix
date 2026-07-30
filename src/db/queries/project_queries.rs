@@ -465,14 +465,36 @@ pub struct ProjectProgress {
     pub expansion_ratio: Option<f64>,
 }
 
+/// Pull one metric out of an atom's `metrics` column, whichever shape it is in.
+///
+/// `{"accuracy": 0.99}` is a plain key lookup. The array shape the agent
+/// protocol documents — `[{"name": "accuracy", "value": 0.99}]` — is not: on a
+/// jsonb array, `metrics -> 'accuracy'` is NULL rather than an error, so reading
+/// only the object shape reports every array-format atom as having no metric at
+/// all. That is what made `best_metric` NULL for every episode of a sweep whose
+/// agents followed the documented protocol, leaving the output curve with no
+/// y-axis. `$2` is the metric key in both branches.
+const METRIC_VALUE_SQL: &str = "
+    CASE jsonb_typeof(a.metrics)
+        WHEN 'object' THEN
+            CASE WHEN jsonb_typeof(a.metrics -> $2) = 'number'
+                 THEN (a.metrics ->> $2)::float8 END
+        WHEN 'array' THEN (
+            SELECT (e ->> 'value')::float8
+            FROM jsonb_array_elements(a.metrics) e
+            WHERE e ->> 'name' = $2
+              AND jsonb_typeof(e -> 'value') = 'number'
+            LIMIT 1)
+    END";
+
 pub async fn get_project_progress(
     pool: &PgPool,
     project_id: &str,
     metric_key: &str,
 ) -> Result<ProjectProgress> {
-    // `metrics -> key` is fetched as jsonb and cast, so a non-numeric value
-    // yields NULL rather than aborting the whole aggregate.
-    let row = sqlx::query(
+    // The value is cast inside a CASE, so a non-numeric or absent metric yields
+    // NULL rather than aborting the whole aggregate.
+    let row = sqlx::query(&format!(
         "SELECT
              COUNT(*)                                             AS atom_count,
              COUNT(*) FILTER (WHERE lifecycle = 'core')           AS core_count,
@@ -482,14 +504,9 @@ pub async fn get_project_progress(
              COUNT(m.v)                                           AS metric_count,
              MAX(m.v)                                             AS best_metric
          FROM atoms a
-         LEFT JOIN LATERAL (
-             SELECT CASE
-                 WHEN jsonb_typeof(a.metrics -> $2) = 'number'
-                 THEN (a.metrics ->> $2)::float8
-             END AS v
-         ) m ON TRUE
-         WHERE a.project_id = $1 AND NOT a.retracted AND NOT a.archived",
-    )
+         LEFT JOIN LATERAL (SELECT {METRIC_VALUE_SQL} AS v) m ON TRUE
+         WHERE a.project_id = $1 AND NOT a.retracted AND NOT a.archived"
+    ))
     .bind(project_id)
     .bind(metric_key)
     .fetch_one(pool)
@@ -501,13 +518,14 @@ pub async fn get_project_progress(
     // Second query rather than a window function: the winning atom is only
     // needed when one exists, and this keeps the aggregate above simple.
     let best_atom_id: Option<String> = if best_metric.is_some() {
-        sqlx::query_scalar(
-            "SELECT atom_id FROM atoms
-             WHERE project_id = $1 AND NOT retracted AND NOT archived
-               AND jsonb_typeof(metrics -> $2) = 'number'
-             ORDER BY (metrics ->> $2)::float8 DESC
-             LIMIT 1",
-        )
+        sqlx::query_scalar(&format!(
+            "SELECT a.atom_id FROM atoms a
+             LEFT JOIN LATERAL (SELECT {METRIC_VALUE_SQL} AS v) m ON TRUE
+             WHERE a.project_id = $1 AND NOT a.retracted AND NOT a.archived
+               AND m.v IS NOT NULL
+             ORDER BY m.v DESC
+             LIMIT 1"
+        ))
         .bind(project_id)
         .bind(metric_key)
         .fetch_optional(pool)
