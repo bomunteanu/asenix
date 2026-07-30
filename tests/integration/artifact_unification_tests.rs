@@ -88,10 +88,34 @@ async fn test_inline_tree_artifact_upload() {
     let agent_id = reg["result"]["agent_id"].as_str().expect("agent_id missing").to_string();
     let api_token = reg["result"]["api_token"].as_str().expect("api_token missing").to_string();
 
+    // Upload the blobs the tree will name. Publishing a tree of hashes that
+    // were never uploaded used to be accepted; it now is not, because a
+    // capsule that cannot be fetched is a false claim of replicability.
+    // See src/api/capsule.rs.
+    let pool = sqlx::PgPool::connect(&super::test_database_url()).await.expect("connect");
+    let storage = asenix::storage::LocalStorage::new(std::path::PathBuf::from("./test_artifacts"));
+    let mut hashes = Vec::new();
+    for content in [b"paper".to_vec(), b"data".to_vec(), b"code".to_vec()] {
+        use asenix::storage::StorageBackend;
+        let hash = hex::encode(blake3::hash(&content).as_bytes());
+        storage.put(&hash, content.clone()).await.expect("store blob");
+        sqlx::query(
+            "INSERT INTO artifacts (hash, type, size_bytes, uploaded_by, uploaded_at)
+             VALUES ($1, 'blob', $2, $3, NOW()) ON CONFLICT (hash) DO NOTHING",
+        )
+        .bind(&hash)
+        .bind(content.len() as i64)
+        .bind(&agent_id)
+        .execute(&pool)
+        .await
+        .expect("insert artifact row");
+        hashes.push(hash);
+    }
+
     let tree_entries = json!([
-        { "name": "paper.pdf",    "hash": "a".repeat(64), "type_": "blob" },
-        { "name": "data",         "hash": "b".repeat(64), "type_": "tree" },
-        { "name": "code/main.py", "hash": "c".repeat(64), "type_": "blob" }
+        { "name": "paper.pdf",    "hash": hashes[0], "type_": "blob" },
+        { "name": "data.csv",     "hash": hashes[1], "type_": "blob" },
+        { "name": "code/main.py", "hash": hashes[2], "type_": "blob" }
     ]);
 
     let pub_resp = rpc_call(&app, "publish_atoms", json!({
@@ -115,4 +139,39 @@ async fn test_inline_tree_artifact_upload() {
     let atoms = pub_resp["result"]["published_atoms"].as_array().expect("published_atoms should be array");
     assert_eq!(atoms.len(), 1, "expected 1 published atom, got {}", atoms.len());
     assert!(atoms[0].is_string(), "expected atom ID string, got: {}", atoms[0]);
+}
+
+/// The contract this feature introduced: a tree naming blobs nobody uploaded
+/// is not a capsule, and publishing it must fail rather than record a hash
+/// that resolves to nothing.
+#[serial]
+#[tokio::test]
+async fn test_inline_tree_with_absent_blobs_is_rejected() {
+    let app = setup_test_app().await;
+
+    let reg = rpc_call(&app, "register_agent_simple", json!({"agent_name": "test-dangling-agent"}), 1).await;
+    let agent_id = reg["result"]["agent_id"].as_str().expect("agent_id").to_string();
+    let api_token = reg["result"]["api_token"].as_str().expect("api_token").to_string();
+
+    let pub_resp = rpc_call(&app, "publish_atoms", json!({
+        "agent_id": agent_id,
+        "api_token": api_token,
+        "atoms": [{
+            "atom_type": "hypothesis",
+            "domain": "research",
+            "statement": "Claims a data package that does not exist",
+            "conditions": {},
+            "artifact_inline": {
+                "artifact_type": "tree",
+                "content": { "entries": [
+                    { "name": "ghost.csv", "hash": "a".repeat(64), "type_": "blob" }
+                ]}
+            }
+        }]
+    }), 2).await;
+
+    assert!(
+        !pub_resp["error"].is_null(),
+        "a tree naming an unuploaded blob must be rejected, got: {pub_resp}"
+    );
 }

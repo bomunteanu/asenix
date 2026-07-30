@@ -3,7 +3,7 @@ use crate::domain::atom::{Atom, AtomType, EmbeddingStatus, Lifecycle};
 use crate::domain::pheromone::*;
 use crate::db::graph_cache::{GraphCache, EdgeType};
 use crate::embedding::calibration::{RadiusCalibrator, RadiusScope};
-use crate::embedding::hybrid::HybridEncoder;
+use crate::embedding::hybrid::{EncodedAtom, HybridEncoder};
 use crate::error::{MoteError, Result};
 use pgvector::Vector;
 use sqlx::{PgPool, Row};
@@ -102,14 +102,32 @@ impl EmbeddingQueue {
     }
 
     async fn process_atom(&self, atom_id: &str) -> Result<()> {
-        let embedding = self.generate_embedding(atom_id).await?;
-        let pg_vector = Vector::from(embedding.clone());
-        sqlx::query("UPDATE atoms SET embedding = $1, embedding_status = 'ready' WHERE atom_id = $2")
+        let encoded = self.generate_embedding(atom_id).await?;
+        let pg_vector = Vector::from(encoded.vector.clone());
+
+        // `embedding_degraded` is written in the same statement as the vector so
+        // the two can never disagree. A vector on disk without its provenance is
+        // exactly the unfalsifiable state this flag exists to prevent.
+        sqlx::query(
+            "UPDATE atoms
+             SET embedding = $1, embedding_status = 'ready', embedding_degraded = $2
+             WHERE atom_id = $3",
+        )
             .bind(&pg_vector)
+            .bind(encoded.semantic_degraded)
             .bind(atom_id)
             .execute(&self.pool)
             .await?;
-        self.update_pheromone_neighbourhood(atom_id, &embedding).await?;
+
+        if encoded.semantic_degraded {
+            warn!(
+                atom_id = %atom_id,
+                "Atom embedded with a hash-fallback vector — its pheromone \
+                 neighbourhood is not semantically meaningful"
+            );
+        }
+
+        self.update_pheromone_neighbourhood(atom_id, &encoded.vector).await?;
         self.generate_summary(atom_id).await?;
         Ok(())
     }
@@ -177,7 +195,7 @@ impl EmbeddingQueue {
         Ok(())
     }
 
-    async fn generate_embedding(&self, atom_id: &str) -> Result<Vec<f32>> {
+    async fn generate_embedding(&self, atom_id: &str) -> Result<EncodedAtom> {
         let row = sqlx::query(
             "SELECT statement, conditions, type, domain FROM atoms WHERE atom_id = $1"
         )
@@ -235,15 +253,15 @@ impl EmbeddingQueue {
             summary: None,
         };
 
-        let embedding = self.hybrid_encoder.encode(&minimal_atom).await?;
+        let encoded = self.hybrid_encoder.encode(&minimal_atom).await?;
         let expected = self.config.total_embedding_dimension();
-        if embedding.len() != expected {
+        if encoded.len() != expected {
             return Err(MoteError::Internal(format!(
                 "Hybrid embedding dimension mismatch: encoder returned {} but config expects {}",
-                embedding.len(), expected
+                encoded.len(), expected
             )));
         }
-        Ok(embedding)
+        Ok(encoded)
     }
 
     /// Update pheromone values for the neighbourhood of a newly embedded atom.

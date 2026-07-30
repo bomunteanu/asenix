@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(serde::Serialize)]
 pub struct HealthResponse {
+    /// "healthy" or "degraded". Degraded means the hub is serving requests but
+    /// the numbers it produces cannot be trusted — see `semantic_degraded`.
     pub status: String,
     pub database: String,
     pub graph_nodes: usize,
@@ -20,10 +22,24 @@ pub struct HealthResponse {
     pub embedding_queue_depth: usize,
     /// Current global neighbourhood radius, measured from the corpus.
     pub neighbourhood_radius: f64,
-    /// How that radius was arrived at: "measured", "bootstrap", "clamped" or "fixed".
-    /// A hub still reporting "bootstrap" long after startup has too few embedded
-    /// atoms to calibrate.
+    /// How that radius was arrived at: "measured", "bootstrap", "clamped",
+    /// "fixed" or "degraded". A hub still reporting "bootstrap" long after
+    /// startup has too few embedded atoms to calibrate; "degraded" means the
+    /// corpus contains hash-fallback vectors and no radius measured over it
+    /// means anything.
     pub neighbourhood_radius_source: String,
+    /// True when the semantic half of the hybrid encoder has fallen back to
+    /// hashing statements, in this process or in an earlier one whose atoms are
+    /// still in the corpus. Everything derived from cosine distance — pheromone
+    /// values, neighbourhoods, novelty, frontier diversity — is meaningless
+    /// while this is set.
+    pub semantic_degraded: bool,
+    /// Detail on the degradation, absent while healthy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_degradation: Option<crate::embedding::health::EmbeddingHealthSnapshot>,
+    /// Atoms in the corpus embedded with a hash fallback. Non-zero means the
+    /// stored vectors are contaminated and those rows need re-embedding.
+    pub degraded_atoms: i64,
 }
 
 #[derive(Default)]
@@ -175,6 +191,90 @@ impl Metrics {
             ));
         }
 
+        // The alert you actually want to page on. Everything else in this file
+        // can look perfectly healthy while this is 1.
+        let health = state.embedding_health.snapshot();
+        let degraded_atoms: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM atoms
+             WHERE embedding_degraded AND NOT retracted AND NOT archived",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+
+        output.push_str(
+            "# HELP mote_semantic_embeddings_degraded 1 when atoms are being embedded with \
+             hash fallbacks instead of real semantic vectors\n",
+        );
+        output.push_str("# TYPE mote_semantic_embeddings_degraded gauge\n");
+        output.push_str(&format!(
+            "mote_semantic_embeddings_degraded {}\n",
+            u8::from(health.degraded || degraded_atoms > 0)
+        ));
+
+        output.push_str(
+            "# HELP mote_embedding_encodes_total Atom encodes by whether the semantic half \
+             was real\n",
+        );
+        output.push_str("# TYPE mote_embedding_encodes_total counter\n");
+        output.push_str(&format!(
+            "mote_embedding_encodes_total{{semantic=\"real\"}} {}\n",
+            health.healthy_encodes
+        ));
+        output.push_str(&format!(
+            "mote_embedding_encodes_total{{semantic=\"fallback\"}} {}\n",
+            health.fallback_encodes
+        ));
+
+        output.push_str(
+            "# HELP mote_degraded_atoms Atoms in the corpus whose stored vector is a \
+             statement hash\n",
+        );
+        output.push_str("# TYPE mote_degraded_atoms gauge\n");
+        output.push_str(&format!("mote_degraded_atoms {}\n", degraded_atoms));
+
+        // Expansion vs exploitation. A fixed-space hyperparameter search can
+        // only ever report zero here; a colony that decides the space itself
+        // was wrong shows up in this ratio and nowhere else.
+        let expansion = sqlx::query(
+            "SELECT COUNT(*)                                   AS atoms,
+                    COUNT(*) FILTER (WHERE expanded_space)     AS expansions
+             FROM atoms WHERE NOT retracted AND NOT archived",
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        let atoms_total: i64 = expansion.try_get("atoms").unwrap_or(0);
+        let expansions: i64 = expansion.try_get("expansions").unwrap_or(0);
+
+        output.push_str(
+            "# HELP mote_space_expansion_atoms_total Atoms that introduced a condition key \
+             nobody was varying\n",
+        );
+        output.push_str("# TYPE mote_space_expansion_atoms_total counter\n");
+        output.push_str(&format!("mote_space_expansion_atoms_total {}\n", expansions));
+
+        output.push_str(
+            "# HELP mote_space_expansion_ratio Fraction of atoms that widened the search \
+             space rather than searching within it\n",
+        );
+        output.push_str("# TYPE mote_space_expansion_ratio gauge\n");
+        output.push_str(&format!(
+            "mote_space_expansion_ratio {}\n",
+            if atoms_total > 0 { expansions as f64 / atoms_total as f64 } else { 0.0 }
+        ));
+
+        let new_keys: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM space_expansions")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap_or(0);
+        output.push_str(
+            "# HELP mote_condition_keys_introduced_total Distinct condition keys ever \
+             introduced across all scopes\n",
+        );
+        output.push_str("# TYPE mote_condition_keys_introduced_total counter\n");
+        output.push_str(&format!("mote_condition_keys_introduced_total {}\n", new_keys));
+
         Ok(output)
     }
 }
@@ -206,6 +306,20 @@ pub async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResp
     .await
     .unwrap_or(0);
 
+    // Atoms whose stored vector is a statement hash. Read from the database
+    // rather than the in-process counter so a restart cannot make a poisoned
+    // corpus look clean.
+    let degraded_atoms: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM atoms
+         WHERE embedding_degraded AND NOT retracted AND NOT archived",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+
+    let health = state.embedding_health.snapshot();
+    let semantic_degraded = health.degraded || degraded_atoms > 0;
+
     let scope = crate::embedding::calibration::RadiusScope::Global;
     let neighbourhood_radius = state.radius_calibrator.radius(&scope).await;
     let neighbourhood_radius_source = state
@@ -213,21 +327,35 @@ pub async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResp
         .current(&scope)
         .await
         .map(|c| c.source.as_str().to_string())
-        .unwrap_or_else(|| "bootstrap".to_string());
+        .unwrap_or_else(|| {
+            // No calibration has run yet. Even the default must respect the
+            // flag — reporting "bootstrap" on a degraded hub implies the only
+            // problem is a small corpus.
+            if semantic_degraded { "degraded" } else { "bootstrap" }.to_string()
+        });
 
     Json(HealthResponse {
-        status: "healthy".to_string(),
+        // Deliberately not "healthy". A monitoring check that only looks at
+        // this field is the most likely thing to be watching, so degradation
+        // has to be visible there and not only in a nested object.
+        status: if semantic_degraded { "degraded" } else { "healthy" }.to_string(),
         database: "connected".to_string(),
         graph_nodes,
         graph_edges,
         embedding_queue_depth: embedding_queue_depth as usize,
         neighbourhood_radius,
         neighbourhood_radius_source,
+        semantic_degraded,
+        semantic_degradation: if semantic_degraded { Some(health) } else { None },
+        degraded_atoms,
     })
 }
 
 pub async fn metrics(State(state): State<Arc<AppState>>) -> std::result::Result<String, (StatusCode, String)> {
-    let metrics = Metrics::default();
+    // Use the live counters from AppState. This used to build a fresh
+    // `Metrics::default()`, so every counter in the scrape was hardcoded to
+    // zero regardless of what the hub had actually done.
+    let metrics = state.metrics.clone();
     match metrics.format_prometheus(&state).await {
         Ok(output) => Ok(output),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),

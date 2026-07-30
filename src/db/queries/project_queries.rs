@@ -1,5 +1,6 @@
 use crate::error::{MoteError, Result};
 use crate::domain::project::{Project, ProjectFile};
+use crate::domain::survey::SurveyMode;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -392,4 +393,157 @@ pub async fn delete_file(pool: &PgPool, project_id: &str, filename: &str) -> Res
         return Err(MoteError::NotFound(format!("file '{}' not found", filename)));
     }
     Ok(())
+}
+
+// ── ablation arm ──────────────────────────────────────────────────────────────
+
+/// The discovery mechanism this project's agents get. See
+/// [`crate::domain::survey::SurveyMode`].
+pub async fn get_survey_mode(pool: &PgPool, project_id: &str) -> Result<SurveyMode> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT survey_mode FROM projects WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(MoteError::Database)?;
+
+    let raw = raw.ok_or_else(|| {
+        MoteError::NotFound(format!("project '{}' not found", project_id))
+    })?;
+
+    raw.parse::<SurveyMode>().map_err(MoteError::Validation)
+}
+
+pub async fn set_survey_mode(pool: &PgPool, project_id: &str, mode: SurveyMode) -> Result<()> {
+    let affected = sqlx::query("UPDATE projects SET survey_mode = $2 WHERE project_id = $1")
+        .bind(project_id)
+        .bind(mode.as_str())
+        .execute(pool)
+        .await
+        .map_err(MoteError::Database)?
+        .rows_affected();
+
+    if affected == 0 {
+        return Err(MoteError::NotFound(format!(
+            "project '{}' not found",
+            project_id
+        )));
+    }
+    Ok(())
+}
+
+/// How far a project has got, for one objective metric.
+///
+/// The sweep runner samples this after every episode to build the
+/// best-metric-against-spend curve, so it deliberately returns the *best value
+/// so far* rather than the latest — the curve is a running maximum and must be
+/// monotonic by construction, not by luck.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProjectProgress {
+    pub project_id: String,
+    pub metric_key: String,
+    /// Best value of `metric_key` across all live atoms, if any atom reports it.
+    pub best_metric: Option<f64>,
+    /// The atom holding `best_metric`, for tracing a result back to its claim.
+    pub best_atom_id: Option<String>,
+    pub atom_count: i64,
+    /// Atoms reporting `metric_key` at all. A large `atom_count` with a small
+    /// `metric_count` means agents are publishing but not measuring.
+    pub metric_count: i64,
+    pub core_count: i64,
+    pub contested_count: i64,
+    /// Atoms whose embedding is a hash fallback. Non-zero invalidates the cell.
+    pub degraded_atoms: i64,
+    /// Atoms that introduced at least one condition key nobody was varying —
+    /// they widened the search space rather than searching inside it.
+    pub expansion_atoms: i64,
+    /// Distinct condition keys first introduced in this project.
+    pub new_condition_keys: i64,
+    /// `expansion_atoms / atom_count`. The novel quantity: hyperparameter
+    /// search assumes a fixed space and can only ever report 0 here.
+    /// `None` when there are no atoms to take a ratio over.
+    pub expansion_ratio: Option<f64>,
+}
+
+pub async fn get_project_progress(
+    pool: &PgPool,
+    project_id: &str,
+    metric_key: &str,
+) -> Result<ProjectProgress> {
+    // `metrics -> key` is fetched as jsonb and cast, so a non-numeric value
+    // yields NULL rather than aborting the whole aggregate.
+    let row = sqlx::query(
+        "SELECT
+             COUNT(*)                                             AS atom_count,
+             COUNT(*) FILTER (WHERE lifecycle = 'core')           AS core_count,
+             COUNT(*) FILTER (WHERE lifecycle = 'contested')      AS contested_count,
+             COUNT(*) FILTER (WHERE embedding_degraded)           AS degraded_atoms,
+             COUNT(*) FILTER (WHERE expanded_space)               AS expansion_atoms,
+             COUNT(m.v)                                           AS metric_count,
+             MAX(m.v)                                             AS best_metric
+         FROM atoms a
+         LEFT JOIN LATERAL (
+             SELECT CASE
+                 WHEN jsonb_typeof(a.metrics -> $2) = 'number'
+                 THEN (a.metrics ->> $2)::float8
+             END AS v
+         ) m ON TRUE
+         WHERE a.project_id = $1 AND NOT a.retracted AND NOT a.archived",
+    )
+    .bind(project_id)
+    .bind(metric_key)
+    .fetch_one(pool)
+    .await
+    .map_err(MoteError::Database)?;
+
+    let best_metric: Option<f64> = row.try_get("best_metric").unwrap_or(None);
+
+    // Second query rather than a window function: the winning atom is only
+    // needed when one exists, and this keeps the aggregate above simple.
+    let best_atom_id: Option<String> = if best_metric.is_some() {
+        sqlx::query_scalar(
+            "SELECT atom_id FROM atoms
+             WHERE project_id = $1 AND NOT retracted AND NOT archived
+               AND jsonb_typeof(metrics -> $2) = 'number'
+             ORDER BY (metrics ->> $2)::float8 DESC
+             LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(metric_key)
+        .fetch_optional(pool)
+        .await
+        .map_err(MoteError::Database)?
+    } else {
+        None
+    };
+
+    let new_condition_keys: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM space_expansions WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .map_err(MoteError::Database)?;
+
+    let atom_count: i64 = row.try_get("atom_count").unwrap_or(0);
+    let expansion_atoms: i64 = row.try_get("expansion_atoms").unwrap_or(0);
+
+    Ok(ProjectProgress {
+        project_id: project_id.to_string(),
+        metric_key: metric_key.to_string(),
+        best_metric,
+        best_atom_id,
+        expansion_atoms,
+        new_condition_keys,
+        expansion_ratio: if atom_count > 0 {
+            Some(expansion_atoms as f64 / atom_count as f64)
+        } else {
+            None
+        },
+        atom_count,
+        metric_count: row.try_get("metric_count").unwrap_or(0),
+        core_count: row.try_get("core_count").unwrap_or(0),
+        contested_count: row.try_get("contested_count").unwrap_or(0),
+        degraded_atoms: row.try_get("degraded_atoms").unwrap_or(0),
+    })
 }

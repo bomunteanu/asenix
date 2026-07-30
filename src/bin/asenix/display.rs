@@ -138,3 +138,7 @@ mod tests {
         );
     }
 }
+
+pub fn warn(msg: &str) {
+    println!("  {} {}", "⚠".yellow(), msg);
+}

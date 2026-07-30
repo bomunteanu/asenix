@@ -8,6 +8,14 @@ use tracing::info;
 /// Controlled by the `EMBEDDING_PROVIDER` env var:
 ///   - `"local"` (default) — in-process ONNX via fastembed-rs
 ///   - `"openai"` — HTTP calls to an OpenAI-compatible endpoint
+///
+/// Local is the default because it is the only option that works with no
+/// configuration at all. The alternative default — an OpenAI endpoint with no
+/// key — does not fail loudly; it makes [`HybridEncoder`] fall back to hashing
+/// statements, which is worse than not starting. See
+/// [`crate::embedding::health`].
+///
+/// [`HybridEncoder`]: crate::embedding::hybrid::HybridEncoder
 pub enum EmbeddingProvider {
     Local(LocalEmbedder),
     OpenAI(SemanticEncoder),
@@ -15,14 +23,22 @@ pub enum EmbeddingProvider {
 
 impl EmbeddingProvider {
     /// Build the provider from environment variables.
-    pub fn from_env() -> Result<Self> {
+    ///
+    /// Loading the local model downloads it on first use and takes a few
+    /// seconds, so this runs on a blocking thread.
+    pub async fn from_env() -> Result<Self> {
         let provider = std::env::var("EMBEDDING_PROVIDER")
             .unwrap_or_else(|_| "local".to_string());
 
         match provider.to_lowercase().as_str() {
             "local" => {
                 info!("Embedding provider: local (fastembed ONNX)");
-                Ok(Self::Local(LocalEmbedder::new()?))
+                let embedder = tokio::task::spawn_blocking(LocalEmbedder::new)
+                    .await
+                    .map_err(|e| {
+                        MoteError::Internal(format!("Local embedder init panicked: {}", e))
+                    })??;
+                Ok(Self::Local(embedder))
             }
             "openai" | "api" => {
                 info!("Embedding provider: OpenAI-compatible API");
@@ -39,6 +55,26 @@ impl EmbeddingProvider {
                 "Unknown EMBEDDING_PROVIDER '{}'. Use 'local' or 'openai'.",
                 other
             ))),
+        }
+    }
+
+    /// Whether this provider can actually produce embeddings.
+    ///
+    /// A local model that loaded is always usable. A remote endpoint is only
+    /// usable if it has credentials or is not the default OpenAI URL.
+    pub fn is_configured(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::OpenAI(encoder) => encoder.is_configured(),
+        }
+    }
+
+    /// A human-readable description of what will be called, for boot logs and
+    /// for the degradation message when it is not usable.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Local(e) => format!("local ONNX model ({} dimensions)", e.dimension()),
+            Self::OpenAI(_) => "OpenAI-compatible HTTP endpoint".to_string(),
         }
     }
 

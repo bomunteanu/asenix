@@ -11,4 +11,5 @@ pub mod mcp_tools;
 pub mod mcp_resources;
 pub mod sse;
 pub mod artifacts;
+pub mod capsule;
 pub mod artifact_processor;

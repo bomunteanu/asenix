@@ -1,35 +1,53 @@
 use crate::error::{MoteError, Result};
-use crate::embedding::semantic::SemanticEncoder;
+use crate::embedding::health::{DegradationKind, EmbeddingHealth};
+use crate::embedding::provider::EmbeddingProvider;
 use crate::embedding::structured::StructuredEncoder;
+use std::sync::Arc;
 use tracing::info;
 
+/// One atom's hybrid vector, plus whether it is trustworthy.
+///
+/// The `degraded` flag travels with the vector rather than being inferred later
+/// because it is only knowable at the moment of encoding: a hash-fallback vector
+/// is indistinguishable from a real one once it has been written to the database.
+#[derive(Debug, Clone)]
+pub struct EncodedAtom {
+    pub vector: Vec<f32>,
+    /// True when the semantic half is a hash of the statement rather than an
+    /// embedding of it. See [`crate::embedding::health`].
+    pub semantic_degraded: bool,
+}
+
+impl EncodedAtom {
+    pub fn len(&self) -> usize {
+        self.vector.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vector.is_empty()
+    }
+}
+
 pub struct HybridEncoder {
-    semantic_encoder: SemanticEncoder,
+    semantic_encoder: Arc<EmbeddingProvider>,
     structured_encoder: StructuredEncoder,
     semantic_weight: f32,
     structured_weight: f32,
+    health: EmbeddingHealth,
 }
 
 impl HybridEncoder {
     pub fn new(
-        semantic_encoder: SemanticEncoder,
+        semantic_encoder: EmbeddingProvider,
         structured_encoder: StructuredEncoder,
     ) -> Result<Self> {
         // Default weights - can be made configurable
-        let semantic_weight = 0.7;
-        let structured_weight = 0.3;
-
-        Ok(Self {
-            semantic_encoder,
-            structured_encoder,
-            semantic_weight,
-            structured_weight,
-        })
+        Self::new_with_weights(semantic_encoder, structured_encoder, 0.7, 0.3)
     }
 
     /// Create hybrid encoder with custom weights
     pub fn new_with_weights(
-        semantic_encoder: SemanticEncoder,
+        semantic_encoder: EmbeddingProvider,
         structured_encoder: StructuredEncoder,
         semantic_weight: f32,
         structured_weight: f32,
@@ -38,34 +56,84 @@ impl HybridEncoder {
         let total_weight = semantic_weight + structured_weight;
         if (total_weight - 1.0).abs() > 0.001 {
             return Err(MoteError::Internal(
-                format!("Semantic weight ({}) and structured weight ({}) must sum to 1.0, got {}", 
+                format!("Semantic weight ({}) and structured weight ({}) must sum to 1.0, got {}",
                     semantic_weight, structured_weight, total_weight)
             ));
         }
 
-        Ok(Self {
-            semantic_encoder,
+        let encoder = Self {
+            semantic_encoder: Arc::new(semantic_encoder),
             structured_encoder,
             semantic_weight,
             structured_weight,
-        })
+            health: EmbeddingHealth::new(),
+        };
+        encoder.check_configuration();
+        Ok(encoder)
+    }
+
+    /// Attach an externally-owned health handle so the rest of the process
+    /// observes this encoder's degradation.
+    ///
+    /// The encoder is moved into the embedding worker at startup, so `/health`,
+    /// `/metrics` and the radius calibrator cannot reach it directly — they hold
+    /// a clone of this handle instead.
+    pub fn with_health(mut self, health: EmbeddingHealth) -> Self {
+        // Transfer rather than re-check: the constructor already ran the
+        // configuration check and logged it once, and re-running it here would
+        // fire the same alarm a second time on the new handle.
+        health.adopt(&self.health);
+        self.health = health;
+        self
+    }
+
+    /// A shared handle to this encoder's health state.
+    pub fn health(&self) -> EmbeddingHealth {
+        self.health.clone()
+    }
+
+    /// Degrade up front when there is no endpoint to call. Without this the
+    /// problem only surfaces once the first atom is published, which on a fresh
+    /// hub can be minutes after boot and long after anyone is watching.
+    fn check_configuration(&self) {
+        if !self.semantic_encoder.is_configured() {
+            self.health.mark_unconfigured(format!(
+                "semantic embedding provider is unusable ({}): set EMBEDDING_API_KEY, \
+                 point EMBEDDING_API_URL at a local embedding server, or unset \
+                 EMBEDDING_PROVIDER to use the built-in local ONNX model",
+                self.semantic_encoder.describe()
+            ));
+        }
     }
 
     /// Encode atom into hybrid vector combining semantic and structured embeddings
-    pub async fn encode(&self, atom: &crate::domain::atom::Atom) -> Result<Vec<f32>> {
+    pub async fn encode(&self, atom: &crate::domain::atom::Atom) -> Result<EncodedAtom> {
         // Get semantic embedding
-        let semantic_vector = if self.semantic_encoder.is_configured() {
+        let (semantic_vector, semantic_degraded) = if self.semantic_encoder.is_configured() {
             match self.semantic_encoder.encode(&atom.statement).await {
-                Ok(vector) => vector,
+                Ok(vector) => {
+                    self.health.record_healthy();
+                    (vector, false)
+                }
                 Err(e) => {
-                    tracing::warn!("Failed to get semantic embedding, using fallback: {}", e);
-                    // Create fallback semantic vector based on statement hash
-                    self.create_fallback_semantic_vector(&atom.statement)?
+                    self.health.record_fallback(
+                        DegradationKind::EncodeFailure,
+                        format!("semantic encode failed after retries: {}", e),
+                    );
+                    tracing::warn!(
+                        atom_id = %atom.atom_id,
+                        "Semantic embedding failed, falling back to statement hash: {}",
+                        e
+                    );
+                    (self.create_fallback_semantic_vector(&atom.statement)?, true)
                 }
             }
         } else {
-            // Use fallback if not configured
-            self.create_fallback_semantic_vector(&atom.statement)?
+            self.health.record_fallback(
+                DegradationKind::Unconfigured,
+                "no semantic embedding endpoint configured",
+            );
+            (self.create_fallback_semantic_vector(&atom.statement)?, true)
         };
 
         // Get structured embedding
@@ -75,14 +143,18 @@ impl HybridEncoder {
         let hybrid_vector = self.combine_vectors(&semantic_vector, &structured_vector)?;
 
         info!(
-            "Created hybrid embedding for atom {}: {} dimensions (semantic: {}, structured: {})",
+            "Created hybrid embedding for atom {}: {} dimensions (semantic: {}, structured: {}, degraded: {})",
             atom.atom_id,
             hybrid_vector.len(),
             semantic_vector.len(),
-            structured_vector.len()
+            structured_vector.len(),
+            semantic_degraded,
         );
 
-        Ok(hybrid_vector)
+        Ok(EncodedAtom {
+            vector: hybrid_vector,
+            semantic_degraded,
+        })
     }
 
     /// Combine semantic and structured vectors using concatenation (not weighted average)
@@ -170,6 +242,9 @@ impl Clone for HybridEncoder {
             structured_encoder: self.structured_encoder.clone(),
             semantic_weight: self.semantic_weight,
             structured_weight: self.structured_weight,
+            // Shares state, so a clone's degradation is visible through the
+            // original. Cloning the encoder must not fork its health.
+            health: self.health.clone(),
         }
     }
 }
@@ -178,13 +253,21 @@ impl Clone for HybridEncoder {
 mod tests {
     use super::*;
     use crate::domain::condition::ConditionRegistry;
+    use crate::embedding::semantic::SemanticEncoder;
     use serde_json::json;
-    use std::sync::Arc;
+
+    /// An unconfigured HTTP provider: constructible without touching the
+    /// network, and unusable in exactly the way the degradation path expects.
+    /// Using the local ONNX provider here would download a model per test.
+    fn test_provider() -> EmbeddingProvider {
+        std::env::remove_var("EMBEDDING_API_KEY");
+        EmbeddingProvider::OpenAI(SemanticEncoder::new().unwrap())
+    }
 
     #[test]
     fn test_hybrid_encoder_creation() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let _structured_encoder = StructuredEncoder::new(registry.clone(), 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(
@@ -200,7 +283,7 @@ mod tests {
     #[test]
     fn test_hybrid_encoder_custom_weights() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new_with_weights(
@@ -218,7 +301,7 @@ mod tests {
     #[test]
     fn test_hybrid_encoder_invalid_weights() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new_with_weights(
@@ -233,7 +316,7 @@ mod tests {
     #[test]
     fn test_combine_vectors() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -269,7 +352,7 @@ mod tests {
     #[test]
     fn test_combine_vectors_different_lengths() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -303,7 +386,7 @@ mod tests {
     #[test]
     fn test_fallback_semantic_vector() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -320,7 +403,7 @@ mod tests {
     #[test]
     fn test_fallback_semantic_vector_determinism() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -338,7 +421,7 @@ mod tests {
     #[test]
     fn test_fallback_semantic_vector_different_inputs() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -353,7 +436,7 @@ mod tests {
     #[tokio::test]
     async fn test_encode_with_fallback() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -395,15 +478,114 @@ mod tests {
         // Encode should work even if semantic encoder is not configured
         let result = encoder.encode(&atom).await;
         assert!(result.is_ok());
-        
-        let embedding = result.unwrap();
-        assert!(!embedding.is_empty());
+
+        let encoded = result.unwrap();
+        assert!(!encoded.is_empty());
+        // ...but it must say so rather than passing hash vectors off as real.
+        assert!(encoded.semantic_degraded);
+        assert!(encoder.health().is_degraded());
+    }
+
+    #[test]
+    fn unconfigured_encoder_is_degraded_before_any_encode() {
+        // The whole point: the hub can refuse to start, rather than finding out
+        // once atoms are already in the corpus.
+        std::env::remove_var("EMBEDDING_API_KEY");
+        let registry = Arc::new(ConditionRegistry::new());
+        let encoder = HybridEncoder::new(
+            test_provider(),
+            StructuredEncoder::new(registry, 10, 2, 4).unwrap(),
+        )
+        .unwrap();
+
+        assert!(encoder.health().is_degraded());
+        let snap = encoder.health().snapshot();
+        assert_eq!(snap.kind, Some("unconfigured"));
+        // Nothing has been encoded, so nothing has been counted.
+        assert_eq!(snap.fallback_encodes, 0);
+    }
+
+    #[test]
+    fn with_health_propagates_startup_degradation() {
+        std::env::remove_var("EMBEDDING_API_KEY");
+        let registry = Arc::new(ConditionRegistry::new());
+        let external = crate::embedding::health::EmbeddingHealth::new();
+        assert!(!external.is_degraded());
+
+        let _encoder = HybridEncoder::new(
+            test_provider(),
+            StructuredEncoder::new(registry, 10, 2, 4).unwrap(),
+        )
+        .unwrap()
+        .with_health(external.clone());
+
+        // The handle the rest of the process holds must learn about the missing
+        // endpoint, not just the one the constructor made.
+        assert!(external.is_degraded());
+    }
+
+    #[tokio::test]
+    async fn degraded_encodes_are_counted_per_atom() {
+        std::env::remove_var("EMBEDDING_API_KEY");
+        let registry = Arc::new(ConditionRegistry::new());
+        let encoder = HybridEncoder::new(
+            test_provider(),
+            StructuredEncoder::new(registry, 10, 2, 4).unwrap(),
+        )
+        .unwrap();
+
+        let mut atom = sample_atom();
+        for i in 0..3 {
+            atom.statement = format!("statement {}", i);
+            let encoded = encoder.encode(&atom).await.unwrap();
+            assert!(encoded.semantic_degraded);
+        }
+
+        let snap = encoder.health().snapshot();
+        assert_eq!(snap.fallback_encodes, 3);
+        assert_eq!(snap.healthy_encodes, 0);
+        assert_eq!(snap.fallback_ratio(), 1.0);
+    }
+
+    fn sample_atom() -> crate::domain::atom::Atom {
+        crate::domain::atom::Atom {
+            atom_id: "test_atom".to_string(),
+            atom_type: crate::domain::atom::AtomType::Finding,
+            domain: "test".to_string(),
+            project_id: None,
+            statement: "Test statement for encoding".to_string(),
+            conditions: json!({"model_params": 1000000000.0}),
+            metrics: None,
+            provenance: json!({}),
+            author_agent_id: "test_agent".to_string(),
+            created_at: chrono::Utc::now(),
+            signature: vec![],
+            artifact_tree_hash: None,
+            confidence: 0.5,
+            ph_attraction: 0.0,
+            ph_repulsion: 0.0,
+            ph_novelty: 0.0,
+            ph_disagreement: 0.0,
+            embedding: None,
+            embedding_status: crate::domain::atom::EmbeddingStatus::Pending,
+            repl_exact: 0,
+            repl_conceptual: 0,
+            repl_extension: 0,
+            traffic: 0,
+            lifecycle: crate::domain::atom::Lifecycle::Provisional,
+            retracted: false,
+            retraction_reason: None,
+            ban_flag: false,
+            archived: false,
+            probationary: false,
+            summary: None,
+        }
     }
 
     #[test]
     fn test_get_dimension() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -418,7 +600,7 @@ mod tests {
         let structured_vector = vec![1.0, 2.0, 3.0, 4.0];
         
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -455,7 +637,7 @@ mod tests {
         let structured_vector = vec![0.0, 0.0, 0.0, 0.0];
         
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -470,7 +652,7 @@ mod tests {
     #[test]
     fn test_fallback_vector_determinism() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();
@@ -484,7 +666,7 @@ mod tests {
     #[test]
     fn test_fallback_vector_different_inputs() {
         let registry = Arc::new(ConditionRegistry::new());
-        let semantic_encoder = SemanticEncoder::new().unwrap();
+        let semantic_encoder = test_provider();
         let structured_encoder = StructuredEncoder::new(registry, 10, 2, 4).unwrap();
         
         let encoder = HybridEncoder::new(semantic_encoder, structured_encoder).unwrap();

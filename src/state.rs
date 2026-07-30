@@ -123,6 +123,11 @@ pub struct AppState {
     /// Serves the current neighbourhood radius, measured from the corpus rather
     /// than hand-tuned. See `crate::embedding::calibration`.
     pub radius_calibrator: crate::embedding::calibration::RadiusCalibrator,
+    /// Whether the semantic encoder is producing real embeddings or hash
+    /// fallbacks. Shared with the `HybridEncoder` inside the embedding worker,
+    /// which is otherwise unreachable from the API layer.
+    /// See `crate::embedding::health`.
+    pub embedding_health: crate::embedding::health::EmbeddingHealth,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -153,8 +158,14 @@ impl AppState {
             crate::domain::condition::ConditionRegistry::new()
         ));
 
+        // One health handle, shared by everything that must not lie about the
+        // embeddings: the encoder writes to it, the calibrator and /health read
+        // from it.
+        let embedding_health = crate::embedding::health::EmbeddingHealth::new();
+
         let radius_calibrator =
-            crate::embedding::calibration::RadiusCalibrator::new(config.radius.clone());
+            crate::embedding::calibration::RadiusCalibrator::new(config.radius.clone())
+                .with_health(embedding_health.clone());
 
         Ok(Self {
             pool,
@@ -170,6 +181,7 @@ impl AppState {
             storage,
             session_store: Arc::new(crate::api::mcp_session::SessionStore::new()),
             radius_calibrator,
+            embedding_health,
         })
     }
 }

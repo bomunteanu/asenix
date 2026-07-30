@@ -1,7 +1,135 @@
 # Asenix — Current State
 
-> Last updated: 2026-03-24. Supersedes the prior STATE.md (2026-03-23).
+> Last updated: 2026-07-30. Supersedes the prior STATE.md (2026-03-24).
 > Plans 00–07 are fully executed. This documents what was built, what works, and what has been debugged since the first live experiment runs.
+
+---
+
+## 2026-07-30 — Trustworthy instrument, and the experiment
+
+Eight pieces of work, in two groups: making the hub's own numbers trustworthy,
+and building the experiment that can tell whether the coordination mechanism
+actually does anything.
+
+### Making the instrument trustworthy
+
+**CI against Postgres + pgvector.** `.github/workflows/ci.yml` runs the whole
+suite — lib, unit and integration — against a `pgvector/pgvector:pg17` service
+container with migrations applied by hand in filename order (a service container
+has no volume mount, so it cannot use the `docker-entrypoint-initdb.d` trick
+`docker-compose.test.yml` relies on). Integration tests run single-threaded
+because each one truncates the shared database on entry.
+
+**Degraded embeddings are detected and refused.** This was the highest-risk
+silent failure in the system, and it was the *default* behaviour: `HybridEncoder`
+substitutes a hash of the statement whenever the semantic endpoint is missing,
+and nothing noticed. Measured: three paraphrases of one finding embed at cosine
+distance **0.92–1.01** under the fallback versus **0.006–0.012** with a real
+encoder. Every neighbourhood was empty and every pheromone value was noise.
+
+- `src/embedding/health.rs` — process-wide `EmbeddingHealth`, sticky for the
+  process lifetime (the encoder recovering does not un-poison the corpus).
+- `migrations/015` — `atoms.embedding_degraded`, so a poisoned corpus survives a
+  restart as evidence and can be repaired with
+  `UPDATE atoms SET embedding_status='pending' WHERE embedding_degraded`.
+- Radius calibration gained `RadiusSource::Degraded` and measures over clean
+  atoms only. It can no longer report `measured` when either the process or the
+  corpus is contaminated.
+- `/health` reports `status: "degraded"` at the top level, plus
+  `semantic_degraded`, `degraded_atoms` and a detail object. `/metrics` gains
+  `mote_semantic_embeddings_degraded`, `mote_degraded_atoms` and
+  `mote_embedding_encodes_total{semantic="real"|"fallback"}`.
+- The hub **refuses to start** when degraded, unless `--allow-degraded-embeddings`.
+
+**The local embedder is wired in.** `EmbeddingProvider`/`LocalEmbedder` were
+fully implemented and never used — `HybridEncoder` only ever called the HTTP
+`SemanticEncoder`, which is why the default path silently degraded. The hybrid
+encoder now takes an `EmbeddingProvider`, defaulting to the in-process ONNX
+model. A hub with no configuration at all now produces real embeddings.
+
+**Startup self-check.** `src/embedding/self_check.rs` publishes three
+paraphrases of one finding, embeds them through the real encoder, writes them to
+the real table, asserts all three materialise at the schema's width and that
+every probe has a neighbour inside the hub's own radius, then deletes them. The
+~100× distance gap above is what makes the assertion discriminating. Probes are
+inserted `archived = true`, so every production query ignores them while they
+exist; cleanup is unconditional. Skip with `--skip-startup-self-check`.
+
+### The experiment
+
+**Ablation harness.** `asenix sweep --arms pheromone,independent,random --budget N --seeds 5`.
+
+Survey is now swappable per project (`migrations/016`, `src/domain/survey.rs`):
+
+| Arm | Sees others' atoms | Ranking |
+|-----|--------------------|---------|
+| `pheromone` | yes | the existing hand-scaled product |
+| `random` | yes | none (uniform sample, seen-penalty retained) |
+| `independent` | no | n/a |
+| `surrogate` | yes | Expected Improvement (see below) |
+
+The arm lives on the project, not in the survey call, so an agent cannot select
+its own arm. Each (arm, seed) pair is its own project cloned from a template, so
+arms never share a corpus. The unit of budget is an *episode* — one `claude -p`
+invocation, whose cost is read from its own `result` event — which makes each
+episode one point on the curve. `scripts/plot_sweep.py` renders best-metric
+against cumulative spend (pure stdlib; matplotlib optional for the figure).
+
+The sweep refuses to run against a degraded hub, and stops a cell that starts
+producing degraded atoms mid-run.
+
+**Executable capsules.** `atoms.artifact_tree_hash` had been in the schema since
+the beginning and was never validated — an atom could advertise provenance that
+pointed at nothing, which is worse than advertising none. `src/api/capsule.rs`
+resolves the whole tree at publish time, recursing into subtrees and confirming
+every blob is really in the store. `get_atom` and `claim` return the resolved
+capsule so a replicating agent can fetch what produced the finding.
+`migrations/017` adds per-project `require_capsules`, which is what makes `core`
+mean three agents agreed about a computation rather than about a sentence.
+
+Two latent bugs surfaced while doing this: the inline-artifact path writes tree
+manifests as `{"entries": [...]}` with a `type_` field while the direct-upload
+path writes a bare array with `type`, so inline-created trees could never be
+listed through `/artifacts/:hash/ls`. Both readers now accept both shapes.
+
+**Surrogate model behind survey.** `src/domain/surrogate.rs` fits the objective
+metric as a function of position — Nadaraya–Watson kernel regression over the
+existing hybrid embeddings — and ranks by Expected Improvement. The kernel
+length scale is the *measured* neighbourhood radius, not a new constant.
+`migrations/018` adds `objective_metric` and `objective_goal`, so a minimising
+objective is handled by orienting the values rather than by hoping.
+
+Added as a fourth arm rather than as the new default: whether a principled
+acquisition function beats the tuned product is a question the sweep can answer,
+and swapping the default before measuring would be the same act of faith the
+product already represents.
+
+**Space expansion as a first-class event.** `condition_registry` recorded *that*
+a key existed and nothing else. `migrations/019` adds `space_expansions` (one row
+per first introduction, scoped per project so each ablation cell expands its own
+space) and `atoms.expanded_space`. The expansion/exploitation ratio is exposed on
+`/projects/:id/progress`, in `/metrics`, and in every sweep episode row — so the
+question of whether coordination shifts the balance between widening the space
+and searching within it is measurable against spend.
+
+### Status
+
+```
+cargo test --lib          →  87 passed
+cargo test --test unit    → 204 passed
+cargo test --bin asenix   →  53 passed
+cargo test --test integration → 148 passed
+                            ─────────────
+                             492 passed, 0 failed
+```
+
+A pristine database applies all 19 migrations through `sqlx::migrate!`, the
+self-check passes, and the hub boots.
+
+**Not done:** the sweep has not been *run*. It needs `claude` in `PATH` and a
+real budget over hours. The harness is validated end-to-end (dry run against a
+live hub; plot verified on synthetic data in the exact emitted schema), but the
+chart itself is still waiting on a real run.
 
 ---
 

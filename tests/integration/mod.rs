@@ -16,6 +16,10 @@ mod auth_tests;
 mod agent_registration_tests;
 mod mcp_lifecycle_tests;
 mod exploration_integration_tests;
+mod capsule_tests;
+mod self_check_tests;
+mod space_expansion_tests;
+mod survey_mode_tests;
 
 use axum::Router;
 use axum::http::{Request, Method};
