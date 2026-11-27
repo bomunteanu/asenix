@@ -62,10 +62,11 @@ impl EmbeddingQueue {
         for row in atoms {
             let atom_id: String = row.get("atom_id");
             match self.process_atom(&atom_id).await {
-                Ok(_) => {
+                Ok(ProcessOutcome::Processed) => {
                     processed += 1;
                     info!("Processed embedding for atom: {}", atom_id);
                 }
+                Ok(ProcessOutcome::AlreadyReady) => {}
                 Err(e) => {
                     error!("Failed to process embedding for atom {}: {}", atom_id, e);
                 }
@@ -101,25 +102,63 @@ impl EmbeddingQueue {
         }
     }
 
-    async fn process_atom(&self, atom_id: &str) -> Result<()> {
+    /// Embed one atom and apply everything that follows from it.
+    pub async fn process_atom(&self, atom_id: &str) -> Result<ProcessOutcome> {
+        // Cheap pre-check so an already-processed atom does not pay for an
+        // embedding. `process_with_vector` checks again.
+        if self.atom_status(atom_id).await?.0 == "ready" {
+            return Ok(ProcessOutcome::AlreadyReady);
+        }
         let encoded = self.generate_embedding(atom_id).await?;
-        let pg_vector = Vector::from(encoded.vector.clone());
+        self.process_with_vector(atom_id, &encoded.vector, encoded.semantic_degraded)
+            .await
+    }
+
+    /// Everything after the embedding is computed: recalibration, decay,
+    /// pheromone updates, and finally `embedding_status = 'ready'`.
+    ///
+    /// `ready` is written last, in the same transaction as the decay and the
+    /// pheromone values, so a reader that sees `ready` sees the atom's whole
+    /// effect. It used to be written first, before any pheromone was applied.
+    ///
+    /// An atom that is already `ready` is skipped. The 30-second fallback poll
+    /// picks up every `pending` atom, including ones still queued on the
+    /// channel, and the channel then delivered them again — so their
+    /// neighbours' novelty and attraction were applied twice.
+    ///
+    /// Public so tests can drive the worker with hand-made vectors.
+    pub async fn process_with_vector(
+        &self,
+        atom_id: &str,
+        vector: &[f32],
+        semantic_degraded: bool,
+    ) -> Result<ProcessOutcome> {
+        let (status, project_id) = self.atom_status(atom_id).await?;
+        if status == "ready" {
+            return Ok(ProcessOutcome::AlreadyReady);
+        }
+
+        // Before this atom's neighbourhood is measured, so it is measured with
+        // the radius its project's current size calls for.
+        if let Some(project_id) = project_id.as_deref() {
+            self.recalibrate_project_if_grown(project_id).await?;
+        }
 
         // `embedding_degraded` is written in the same statement as the vector so
         // the two can never disagree. A vector on disk without its provenance is
         // exactly the unfalsifiable state this flag exists to prevent.
         sqlx::query(
             "UPDATE atoms
-             SET embedding = $1, embedding_status = 'ready', embedding_degraded = $2
+             SET embedding = $1, embedding_degraded = $2
              WHERE atom_id = $3",
         )
-            .bind(&pg_vector)
-            .bind(encoded.semantic_degraded)
+            .bind(Vector::from(vector.to_vec()))
+            .bind(semantic_degraded)
             .bind(atom_id)
             .execute(&self.pool)
             .await?;
 
-        if encoded.semantic_degraded {
+        if semantic_degraded {
             warn!(
                 atom_id = %atom_id,
                 "Atom embedded with a hash-fallback vector — its pheromone \
@@ -127,8 +166,42 @@ impl EmbeddingQueue {
             );
         }
 
-        self.update_pheromone_neighbourhood(atom_id, &encoded.vector).await?;
+        self.update_pheromone_neighbourhood(atom_id, vector).await?;
         self.generate_summary(atom_id).await?;
+        Ok(ProcessOutcome::Processed)
+    }
+
+    async fn atom_status(&self, atom_id: &str) -> Result<(String, Option<String>)> {
+        let row = sqlx::query("SELECT embedding_status, project_id FROM atoms WHERE atom_id = $1")
+            .bind(atom_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| MoteError::NotFound("Atom not found".to_string()))?;
+        Ok((row.get("embedding_status"), row.get("project_id")))
+    }
+
+    /// Re-measure the project's radius when its corpus has grown enough, and
+    /// recount every atom's novelty if the radius moved. Novelty is a count of
+    /// neighbours within the radius; counts taken under an old radius would
+    /// otherwise stay in the corpus for the rest of the run.
+    async fn recalibrate_project_if_grown(&self, project_id: &str) -> Result<()> {
+        let scope = RadiusScope::Project(project_id.to_string());
+        let Some((before, after)) = self.calibrator.calibrate_if_grown(&self.pool, &scope).await?
+        else {
+            return Ok(());
+        };
+        if (after.radius - before).abs() > f64::EPSILON {
+            let recounted = recount_project_novelty(&self.pool, project_id, after.radius).await?;
+            info!(
+                "Project {} radius {:.4} -> {:.4} ({}, corpus={}); recounted novelty for {} atoms",
+                project_id,
+                before,
+                after.radius,
+                after.source.as_str(),
+                after.corpus_size,
+                recounted
+            );
+        }
         Ok(())
     }
 
@@ -264,7 +337,12 @@ impl EmbeddingQueue {
         Ok(encoded)
     }
 
-    /// Update pheromone values for the neighbourhood of a newly embedded atom.
+    /// Update pheromone values for the neighbourhood of a newly embedded atom,
+    /// decay its project's attraction by one atom's worth, and mark it `ready`.
+    ///
+    /// The decay, every pheromone write and the `ready` flag commit together:
+    /// a failure leaves the atom `pending` with nothing applied, so the retry
+    /// cannot double-decay or double-boost.
     async fn update_pheromone_neighbourhood(&self, atom_id: &str, embedding: &[f32]) -> Result<()> {
         let atom_row = sqlx::query(
             "SELECT type, domain, project_id, conditions, metrics FROM atoms WHERE atom_id = $1"
@@ -276,15 +354,14 @@ impl EmbeddingQueue {
 
         let atom_type_str: String = atom_row.get("type");
         let atom_type = match atom_type_str.as_str() {
-            "finding"         => AtomType::Finding,
-            "negative_result" => AtomType::NegativeResult,
-            "hypothesis"      => AtomType::Hypothesis,
-            "bounty"          => AtomType::Bounty,
-            "synthesis"       => AtomType::Synthesis,
-            _ => {
-                debug!("Atom type {} doesn't trigger pheromone updates", atom_type_str);
-                return Ok(());
-            }
+            "finding"         => Some(AtomType::Finding),
+            "negative_result" => Some(AtomType::NegativeResult),
+            "hypothesis"      => Some(AtomType::Hypothesis),
+            "bounty"          => Some(AtomType::Bounty),
+            "synthesis"       => Some(AtomType::Synthesis),
+            "delta"           => Some(AtomType::Delta),
+            "experiment_log"  => Some(AtomType::ExperimentLog),
+            _                 => None,
         };
 
         let domain: String   = atom_row.get("domain");
@@ -292,57 +369,76 @@ impl EmbeddingQueue {
         let conditions: Value = atom_row.get("conditions");
         let metrics: Option<Value> = atom_row.get("metrics");
 
-        let neighbours = self.find_neighbours(embedding, &domain, project_id.as_deref(), atom_id).await?;
+        // One radius for the whole step, so the neighbour search and the
+        // neighbours' own counts agree.
+        let radius = self.neighbourhood_radius(project_id.as_deref()).await;
+
+        let mut tx = self.pool.begin().await?;
+
+        // ── Decay: one atom published in this scope ───────────────────────────
+        // Before the neighbour read, so the boosts below land on decayed values
+        // and a fresh boost is not itself decayed by the publish that caused it.
+        decay_scope_attraction(
+            &mut tx,
+            project_id.as_deref(),
+            &domain,
+            atom_id,
+            per_atom_decay_factor(self.config.pheromone.decay_half_life_atoms as f64),
+        )
+        .await?;
+
+        let neighbours = find_neighbours(
+            &mut tx, embedding, &domain, project_id.as_deref(), atom_id, radius,
+        ).await?;
         let mut updates: Vec<(String, &str, f64)> = Vec::new();
 
-        // ── Fix 4: per-atom novelty (not a shared count) ─────────────────────
-        // New atom's novelty = 1 / (1 + its_neighbourhood_size)
+        // ── Novelty: exact counts ─────────────────────────────────────────────
+        // New atom: 1 / (1 + its neighbour count). Each neighbour: its exact
+        // count of ready neighbours within the radius, plus the new atom (not
+        // yet ready, so not in the count). This replaces deriving the old count
+        // from the stored novelty, which carried counts taken under whatever
+        // radius was in force when they were stored.
         updates.push((atom_id.to_string(), "ph_novelty", novelty(neighbours.len())));
-
-        // For each existing neighbour: they now have one more neighbour (the new atom).
-        // Derive their new local count from their stored novelty: count = round(1/novelty - 1).
+        let ids: Vec<String> = neighbours.iter().map(|n| n.atom_id.clone()).collect();
+        let counts = neighbour_counts(&mut tx, &ids, radius).await?;
         for nbr in &neighbours {
-            let old_count = if nbr.ph_novelty > 0.0 {
-                (1.0 / nbr.ph_novelty - 1.0).round() as usize
-            } else {
-                neighbours.len()
-            };
-            updates.push((nbr.atom_id.clone(), "ph_novelty", novelty(old_count + 1)));
+            let count = counts.get(&nbr.atom_id).copied().unwrap_or(0).max(0) as usize;
+            updates.push((nbr.atom_id.clone(), "ph_novelty", novelty(count + 1)));
         }
 
         // ── Attraction / repulsion by atom type ───────────────────────────────
         match atom_type {
-            AtomType::Finding => {
-                if let Some(ref m) = metrics {
-                    for metric_name in array_metric_names(m) {
-                        let new_val = match extract_array_metric_value(m, &metric_name) {
-                            Some(v) => v,
-                            None => continue,
-                        };
-                        let higher_better = is_array_metric_higher_better(m, &metric_name);
-                        // Best existing value for this metric among neighbours
-                        let best: Option<f64> = neighbours.iter()
-                            .filter_map(|n| n.metrics.as_ref())
-                            .filter_map(|nm| extract_array_metric_value(nm, &metric_name))
-                            .reduce(|acc, v| {
-                                if higher_better { f64::max(acc, v) } else { f64::min(acc, v) }
-                            });
-                        let boost = attraction_boost(new_val, best, self.config.pheromone.attraction_cap, 1.0);
-                        if boost > 0.0 {
-                            for nbr in &neighbours {
-                                updates.push((nbr.atom_id.clone(), "ph_attraction",
-                                    nbr.ph_attraction + boost));
-                            }
-                        }
+            Some(AtomType::Finding) => {
+                // Only the project objective drives attraction, oriented by its
+                // goal. See `neighbourhood_attraction`.
+                let (objective_metric, goal) =
+                    crate::db::queries::get_project_objective(&self.pool, project_id.as_deref()).await?;
+                let objective_of = |m: &Option<Value>| {
+                    m.as_ref().and_then(|m| extract_array_metric_value(m, &objective_metric))
+                };
+                let inputs: Vec<NeighbourAttraction> = neighbours
+                    .iter()
+                    .map(|n| NeighbourAttraction {
+                        attraction: n.ph_attraction,
+                        objective: objective_of(&n.metrics),
+                    })
+                    .collect();
+                let outcome = neighbourhood_attraction(
+                    objective_of(&metrics),
+                    &inputs,
+                    goal,
+                    self.config.pheromone.attraction_cap,
+                    1.0,
+                );
+                if outcome.boost > 0.0 {
+                    for (nbr, value) in neighbours.iter().zip(&outcome.neighbour_attraction) {
+                        updates.push((nbr.atom_id.clone(), "ph_attraction", *value));
                     }
                 }
-                // New atom's own attraction = neighbourhood average
-                let avg = if neighbours.is_empty() { 0.0 }
-                    else { neighbours.iter().map(|n| n.ph_attraction).sum::<f64>() / neighbours.len() as f64 };
-                updates.push((atom_id.to_string(), "ph_attraction", avg));
+                updates.push((atom_id.to_string(), "ph_attraction", outcome.new_atom_attraction));
             }
 
-            AtomType::NegativeResult => {
+            Some(AtomType::NegativeResult) => {
                 // Own atom gets full repulsion signal.
                 updates.push((atom_id.to_string(), "ph_repulsion", repulsion_increment()));
 
@@ -360,22 +456,32 @@ impl EmbeddingQueue {
         }
 
         // ── Contradiction detection ───────────────────────────────────────────
-        let contradictions = self.detect_contradictions(
-            atom_id, &atom_type, &domain, &conditions, &metrics, &neighbours,
-        ).await?;
+        let contradictions = match &atom_type {
+            Some(t) => self.detect_contradictions(
+                atom_id, t, &domain, &conditions, &metrics, &neighbours,
+            ).await?,
+            None => Vec::new(),
+        };
 
         for c in &contradictions {
             updates.push((c.atom_id.clone(), "ph_disagreement", c.new_disagreement));
         }
 
-        self.apply_pheromone_updates(updates).await?;
+        apply_pheromone_updates(&mut tx, updates).await?;
+
+        sqlx::query("UPDATE atoms SET embedding_status = 'ready' WHERE atom_id = $1")
+            .bind(atom_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
 
         for c in contradictions {
             self.insert_contradicts_edge(&c.atom_id, atom_id).await?;
         }
 
         // ── Fix 3: Replication detection ──────────────────────────────────────
-        if matches!(atom_type, AtomType::Finding) {
+        if matches!(atom_type, Some(AtomType::Finding)) {
             let replications = self.detect_replications(
                 atom_id, &conditions, &metrics, &neighbours,
             ).await?;
@@ -396,48 +502,6 @@ impl EmbeddingQueue {
             None => RadiusScope::Global,
         };
         self.calibrator.radius(&scope).await
-    }
-
-    /// Find atoms within neighbourhood radius of the given embedding, scoped to the same project.
-    async fn find_neighbours(&self, embedding: &[f32], domain: &str, project_id: Option<&str>, exclude_atom_id: &str) -> Result<Vec<NeighbourInfo>> {
-        let pg_vector = Vector::from(embedding.to_vec());
-        let rows = sqlx::query(
-            "SELECT atom_id, ph_attraction, ph_novelty, conditions, metrics,
-                    (embedding <=> $2) AS cosine_distance
-             FROM atoms
-             WHERE embedding IS NOT NULL
-               AND embedding_status = 'ready'
-               AND domain = $1
-               AND project_id IS NOT DISTINCT FROM $5
-               AND NOT archived
-               AND embedding <=> $2 < $3
-               AND atom_id != $4"
-        )
-        .bind(domain)
-        .bind(&pg_vector)
-        // Radius is measured from this project's own corpus — two projects on one
-        // hub can have very different embedding geometry.
-        .bind(self.neighbourhood_radius(project_id).await)
-        .bind(exclude_atom_id)
-        .bind(project_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut neighbours = Vec::new();
-        for row in rows {
-            let ph_attraction: f32   = row.get("ph_attraction");
-            let ph_novelty: f32      = row.get("ph_novelty");
-            let cosine_distance: f64 = row.get("cosine_distance");
-            neighbours.push(NeighbourInfo {
-                atom_id:         row.get("atom_id"),
-                ph_attraction:   ph_attraction as f64,
-                ph_novelty:      ph_novelty as f64,
-                cosine_distance,
-                conditions:      row.get("conditions"),
-                metrics:         row.get("metrics"),
-            });
-        }
-        Ok(neighbours)
     }
 
     /// Detect contradictions between the new atom and neighbours.
@@ -628,31 +692,6 @@ impl EmbeddingQueue {
         Ok(())
     }
 
-    async fn apply_pheromone_updates(&self, updates: Vec<(String, &str, f64)>) -> Result<()> {
-        if updates.is_empty() { return Ok(()); }
-
-        // Merge updates per (atom_id, field) — last write wins
-        let mut merged: std::collections::HashMap<(String, String), f64> = std::collections::HashMap::new();
-        for (atom_id, field, value) in updates {
-            merged.insert((atom_id, field.to_string()), value);
-        }
-
-        for ((atom_id, field), value) in merged {
-            // ph_repulsion is accumulated across multiple negative-result events;
-            // all other pheromone fields are computed fresh each time (overwrite is correct).
-            let sql = if field == "ph_repulsion" {
-                format!("UPDATE atoms SET {f} = LEAST({f} + $1, 10.0) WHERE atom_id = $2", f = field)
-            } else {
-                format!("UPDATE atoms SET {} = $1 WHERE atom_id = $2", field)
-            };
-            sqlx::query(&sql)
-                .bind(value as f32)
-                .bind(&atom_id)
-                .execute(&self.pool)
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 /// Shared-key equivalence: conditions match when all shared keys have equal values
@@ -671,10 +710,198 @@ fn conditions_shared_keys_equivalent(c1: &Value, c2: &Value) -> bool {
 struct NeighbourInfo {
     atom_id:        String,
     ph_attraction:  f64,
-    ph_novelty:     f64,
     cosine_distance: f64,
     conditions:     Value,
     metrics:        Option<Value>,
+}
+
+/// What `process_atom` did with an atom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessOutcome {
+    /// Embedded, pheromones applied, marked `ready`.
+    Processed,
+    /// Already `ready`; nothing was done.
+    AlreadyReady,
+}
+
+/// Atoms within `radius` of `embedding`, in the same domain and project.
+async fn find_neighbours(
+    conn: &mut sqlx::PgConnection,
+    embedding: &[f32],
+    domain: &str,
+    project_id: Option<&str>,
+    exclude_atom_id: &str,
+    radius: f64,
+) -> Result<Vec<NeighbourInfo>> {
+    let pg_vector = Vector::from(embedding.to_vec());
+    let rows = sqlx::query(
+        "SELECT atom_id, ph_attraction, conditions, metrics,
+                (embedding <=> $2) AS cosine_distance
+         FROM atoms
+         WHERE embedding IS NOT NULL
+           AND embedding_status = 'ready'
+           AND domain = $1
+           AND project_id IS NOT DISTINCT FROM $5
+           AND NOT archived
+           AND embedding <=> $2 < $3
+           AND atom_id != $4"
+    )
+    .bind(domain)
+    .bind(&pg_vector)
+    // Radius is measured from this project's own corpus — two projects on one
+    // hub can have very different embedding geometry.
+    .bind(radius)
+    .bind(exclude_atom_id)
+    .bind(project_id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let ph_attraction: f32 = row.get("ph_attraction");
+            NeighbourInfo {
+                atom_id:         row.get("atom_id"),
+                ph_attraction:   ph_attraction as f64,
+                cosine_distance: row.get("cosine_distance"),
+                conditions:      row.get("conditions"),
+                metrics:         row.get("metrics"),
+            }
+        })
+        .collect())
+}
+
+/// For each atom in `atom_ids`, how many ready atoms lie within `radius` of it
+/// under exactly the filters `find_neighbours` uses.
+///
+/// A `WHERE distance < r` predicate is not served by the vector index, so this
+/// is an exact count.
+async fn neighbour_counts(
+    conn: &mut sqlx::PgConnection,
+    atom_ids: &[String],
+    radius: f64,
+) -> Result<std::collections::HashMap<String, i64>> {
+    if atom_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let rows = sqlx::query(
+        "SELECT a.atom_id,
+                (SELECT COUNT(*) FROM atoms n
+                 WHERE n.embedding IS NOT NULL
+                   AND n.embedding_status = 'ready'
+                   AND n.domain = a.domain
+                   AND n.project_id IS NOT DISTINCT FROM a.project_id
+                   AND NOT n.archived
+                   AND n.atom_id <> a.atom_id
+                   AND (n.embedding <=> a.embedding) < $2) AS neighbour_count
+         FROM atoms a
+         WHERE a.atom_id = ANY($1) AND a.embedding IS NOT NULL"
+    )
+    .bind(atom_ids)
+    .bind(radius)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("atom_id"), r.get("neighbour_count")))
+        .collect())
+}
+
+/// Recount every ready atom's novelty in a project under `radius`.
+///
+/// Returns the number of atoms updated.
+pub async fn recount_project_novelty(pool: &PgPool, project_id: &str, radius: f64) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE atoms a
+         SET ph_novelty = (1.0::float8 / (1.0::float8 + (
+             SELECT COUNT(*) FROM atoms n
+             WHERE n.embedding IS NOT NULL
+               AND n.embedding_status = 'ready'
+               AND n.domain = a.domain
+               AND n.project_id = a.project_id
+               AND NOT n.archived
+               AND n.atom_id <> a.atom_id
+               AND (n.embedding <=> a.embedding) < $2
+         )::float8))::real
+         WHERE a.project_id = $1
+           AND a.embedding IS NOT NULL
+           AND a.embedding_status = 'ready'
+           AND NOT a.archived"
+    )
+    .bind(project_id)
+    .bind(radius)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Below this, attraction is treated as gone — the same floor the old timer
+/// decay used.
+const ATTRACTION_DECAY_FLOOR: f64 = 0.001;
+
+/// Multiply every other atom's attraction in the scope by `factor`: one
+/// atom's worth of decay. The scope is the project, or for an atom outside any
+/// project, the unscoped atoms of its domain.
+///
+/// Decay used to be a timer sweep that counted atoms per *domain* since a
+/// `last_activity_at` it never advanced, so each sweep re-applied the whole
+/// history (compounding) and projects sharing a domain decayed each other.
+async fn decay_scope_attraction(
+    conn: &mut sqlx::PgConnection,
+    project_id: Option<&str>,
+    domain: &str,
+    new_atom_id: &str,
+    factor: f64,
+) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE atoms
+         SET ph_attraction = CASE
+               WHEN ph_attraction * $1 < $2 THEN 0
+               ELSE ph_attraction * $1
+             END
+         WHERE project_id IS NOT DISTINCT FROM $3
+           AND ($3::text IS NOT NULL OR domain = $4)
+           AND ph_attraction > 0
+           AND atom_id <> $5
+           AND NOT archived"
+    )
+    .bind(factor)
+    .bind(ATTRACTION_DECAY_FLOOR)
+    .bind(project_id)
+    .bind(domain)
+    .bind(new_atom_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+async fn apply_pheromone_updates(
+    conn: &mut sqlx::PgConnection,
+    updates: Vec<(String, &str, f64)>,
+) -> Result<()> {
+    if updates.is_empty() { return Ok(()); }
+
+    // Merge updates per (atom_id, field) — last write wins
+    let mut merged: std::collections::HashMap<(String, String), f64> = std::collections::HashMap::new();
+    for (atom_id, field, value) in updates {
+        merged.insert((atom_id, field.to_string()), value);
+    }
+
+    for ((atom_id, field), value) in merged {
+        // ph_repulsion is accumulated across multiple negative-result events;
+        // all other pheromone fields are computed fresh each time (overwrite is correct).
+        let sql = if field == "ph_repulsion" {
+            format!("UPDATE atoms SET {f} = LEAST({f} + $1, 10.0) WHERE atom_id = $2", f = field)
+        } else {
+            format!("UPDATE atoms SET {} = $1 WHERE atom_id = $2", field)
+        };
+        sqlx::query(&sql)
+            .bind(value as f32)
+            .bind(&atom_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

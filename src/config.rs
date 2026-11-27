@@ -39,6 +39,25 @@ pub struct PheromoneConfig {
     pub attraction_cap: f64,
     pub disagreement_threshold: f64,
     pub exploration_samples: u32,
+    /// Added to attraction inside the suggestion score. Every atom starts at
+    /// zero attraction, and a product with a zero factor ranks a young corpus
+    /// as one big tie; the floor lets novelty, repulsion and claims order atoms
+    /// nobody has boosted yet. Dimensionless, like the boosts themselves
+    /// (relative improvements), so 0.05 reads as "a 5% improvement".
+    #[serde(default = "default_attraction_floor")]
+    pub attraction_floor: f64,
+    /// How many top-scored atoms the pheromone (and surrogate) arm considers
+    /// before sampling. Atoms below the cut can never be suggested.
+    #[serde(default = "default_survey_candidate_cap")]
+    pub survey_candidate_cap: usize,
+}
+
+fn default_attraction_floor() -> f64 {
+    0.05
+}
+
+fn default_survey_candidate_cap() -> usize {
+    100
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,12 +78,23 @@ pub struct WorkersConfig {
     pub bounty_sparse_region_max_atoms: i64,
     pub lifecycle_check_interval_minutes: u64,
     pub metrics_collection_interval_seconds: u64,
+    /// Start the bounty worker. Its interval cannot express "never", and a
+    /// simulation run must not have bounty atoms injected into its corpus.
+    #[serde(default = "default_true")]
+    pub bounty_enabled: bool,
+    /// Start the emergence-metrics collector (global k-means every interval).
+    #[serde(default = "default_true")]
+    pub metrics_collector_enabled: bool,
     /// Number of k-means clusters for the frontier_diversity metric.
     /// Fixed k required for temporal comparability across the sweep — see
     /// src/metrics/diversity.rs module docs for the full rationale.
     /// Default 8: reflects ~5 independent axes in the llm_efficiency domain
     /// with slack for unexpected sub-regions.
     pub frontier_diversity_k: usize,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,8 +156,13 @@ pub struct RadiusConfig {
     /// Minimum embedded atoms in scope before calibration is attempted.
     pub min_atoms: usize,
 
-    /// How often the calibration worker refreshes. Radius drifts as the corpus
-    /// grows, so this does not need to be frequent.
+    /// A project is re-measured by the embedding worker once its embedded
+    /// corpus has grown by this factor since the last measurement. Growth, not
+    /// wall-clock, is what moves the k-dist distribution.
+    pub recalibrate_growth: f64,
+
+    /// How often the calibration worker refreshes the *global* radius.
+    /// Projects are recalibrated on growth by the embedding worker instead.
     pub recalibrate_interval_minutes: u64,
 }
 
@@ -166,6 +201,9 @@ impl RadiusConfig {
         if self.recalibrate_interval_minutes == 0 {
             anyhow::bail!("radius.recalibrate_interval_minutes must be > 0");
         }
+        if !(self.recalibrate_growth > 1.0) {
+            anyhow::bail!("radius.recalibrate_growth must be > 1.0");
+        }
         Ok(())
     }
 }
@@ -183,7 +221,8 @@ impl Default for RadiusConfig {
             min: 0.05,
             max: 1.0,
             bootstrap: 0.75,
-            min_atoms: 25,
+            min_atoms: 10,
+            recalibrate_growth: 1.25,
             recalibrate_interval_minutes: 15,
         }
     }
@@ -228,6 +267,12 @@ impl Config {
         }
         if self.pheromone.exploration_samples == 0 {
             anyhow::bail!("exploration_samples must be > 0");
+        }
+        if !(self.pheromone.attraction_floor >= 0.0) {
+            anyhow::bail!("attraction_floor must be >= 0");
+        }
+        if self.pheromone.survey_candidate_cap == 0 {
+            anyhow::bail!("survey_candidate_cap must be > 0");
         }
         if self.workers.bounty_needed_novelty_threshold < 0.0 || self.workers.bounty_needed_novelty_threshold > 1.0 {
             anyhow::bail!("bounty_needed_novelty_threshold must be between 0.0 and 1.0");

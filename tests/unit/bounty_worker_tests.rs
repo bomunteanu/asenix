@@ -39,6 +39,7 @@ async fn setup_test_db() -> PgPool {
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
         "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string()
     });
+    crate::assert_disposable_database(&database_url);
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await

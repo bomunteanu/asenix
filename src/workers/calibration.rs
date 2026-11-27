@@ -1,9 +1,10 @@
 //! Keeps the neighbourhood radius in step with the corpus.
 //!
 //! The radius is measured from the atoms that exist, so it goes stale as atoms
-//! are added. This worker re-measures it on a timer: once at startup so the hub
-//! never serves a whole session on the cold-start bootstrap value, then every
-//! `radius.recalibrate_interval_minutes`.
+//! are added. This worker measures every scope once at startup, so a restarted
+//! hub does not serve existing projects on the cold-start bootstrap value, then
+//! re-measures the global radius every `radius.recalibrate_interval_minutes`.
+//! Projects are re-measured on corpus growth by the embedding worker.
 //!
 //! Calibration is a handful of index-ordered kNN probes, so the interval can be
 //! generous — the radius drifts slowly, and every read is served from cache.
@@ -54,7 +55,14 @@ impl CalibrationWorker {
 
         loop {
             tokio::select! {
-                _ = interval.tick() => self.tick().await,
+                // Only the global radius on the timer: each project is
+                // recalibrated on corpus growth by the embedding worker, which
+                // also recounts its novelty when the radius moves.
+                _ = interval.tick() => {
+                    if let Err(e) = self.calibrator.calibrate_global(&self.pool).await {
+                        error!("Global radius calibration failed: {}", e);
+                    }
+                }
                 _ = self.cancel_token.cancelled() => {
                     info!("Radius calibration worker shutting down");
                     break;

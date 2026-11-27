@@ -120,3 +120,45 @@ fn total_embedding_dimension_is_semantic_plus_structured() {
     );
     assert_eq!(config.total_embedding_dimension(), 778); // 768 + 10
 }
+
+/// Keys added for stage 0 default to the previous behaviour when a config file
+/// predates them, so existing deployments do not change.
+#[test]
+fn stage0_keys_default_to_previous_behaviour_when_absent() {
+    let config = valid_config();
+    assert_eq!(config.pheromone.survey_candidate_cap, 100);
+    assert_eq!(config.pheromone.attraction_floor, 0.05);
+    assert!(config.workers.bounty_enabled);
+    assert!(config.workers.metrics_collector_enabled);
+    assert_eq!(asenix::config::RadiusConfig::default().min_atoms, 10);
+    assert_eq!(asenix::config::RadiusConfig::default().recalibrate_growth, 1.25);
+}
+
+#[test]
+fn the_stage0_config_parses_and_validates() {
+    let config = Config::load_from_file(&PathBuf::from("config.stage0.toml"))
+        .expect("config.stage0.toml must parse");
+    config.validate().expect("config.stage0.toml must validate");
+    assert_eq!(config.hub.listen_address, "127.0.0.1:3100");
+    assert!(!config.workers.bounty_enabled);
+    assert!(!config.workers.metrics_collector_enabled);
+    assert_eq!(config.pheromone.survey_candidate_cap, 1000);
+    assert_eq!(config.radius.min, 0.001);
+    assert_eq!(config.radius.min_atoms, 10);
+    assert!(config.radius.sample_size >= 100_000);
+}
+
+#[test]
+fn validation_rejects_non_growing_recalibration_and_bad_survey_knobs() {
+    let mut c = valid_config();
+    c.radius.recalibrate_growth = 1.0;
+    assert!(c.validate().is_err());
+
+    let mut c = valid_config();
+    c.pheromone.attraction_floor = -0.1;
+    assert!(c.validate().is_err());
+
+    let mut c = valid_config();
+    c.pheromone.survey_candidate_cap = 0;
+    assert!(c.validate().is_err());
+}

@@ -14,6 +14,7 @@
 //! | `random` | yes | no |
 //! | `independent` | no | n/a |
 //! | `surrogate` | yes | yes (Expected Improvement) |
+//! | `leaderboard` | yes | no (top-k by the objective) |
 //!
 //! Comparing `pheromone` against `random` isolates the value of the *ranking*.
 //! Comparing `random` against `independent` isolates the value of *seeing each
@@ -32,12 +33,13 @@ pub enum SurveyMode {
     /// behaviour they had before the column existed.
     #[default]
     Pheromone,
-    /// Suggestions are a uniform random sample of the project's atoms.
+    /// Suggestions are a uniform random sample of the project's whole corpus.
     ///
-    /// The per-agent seen-penalty still applies, because it is anti-repetition
-    /// bookkeeping rather than a stigmergic signal. Leaving it out would make
-    /// this arm a strawman that re-serves the same atoms forever, and the
-    /// resulting "win" for pheromone would be a measurement of that strawman.
+    /// It used to shuffle the pheromone arm's top 100 — so once a project had
+    /// more than 100 atoms it could only ever suggest what pheromone ranked
+    /// highly — and it applied the seen-penalty, which made it non-uniform. It
+    /// now draws uniformly from every live atom in the project, with no
+    /// penalty, so it is a clean "shared corpus, no ranking" control.
     Random,
     /// Survey returns nothing at all.
     ///
@@ -51,6 +53,11 @@ pub enum SurveyMode {
     /// because whether it actually wins is a question for the sweep. See
     /// [`crate::domain::surrogate`].
     Surrogate,
+    /// The `limit` best atoms by the project's objective, oriented by its goal.
+    ///
+    /// The greedy baseline: no pheromone input, no seen-penalty, no claim
+    /// damping, deterministic. Ties go to the newest atom.
+    Leaderboard,
 }
 
 impl SurveyMode {
@@ -60,15 +67,114 @@ impl SurveyMode {
             SurveyMode::Random => "random",
             SurveyMode::Independent => "independent",
             SurveyMode::Surrogate => "surrogate",
+            SurveyMode::Leaderboard => "leaderboard",
         }
     }
 
-    pub const ALL: [SurveyMode; 4] = [
+    pub const ALL: [SurveyMode; 5] = [
         SurveyMode::Pheromone,
         SurveyMode::Random,
         SurveyMode::Independent,
         SurveyMode::Surrogate,
+        SurveyMode::Leaderboard,
     ];
+}
+
+/// Single-draw selection probabilities for the pheromone arm.
+///
+/// Scores are standardised before the softmax, so `temperature` is in units of
+/// standard deviations of the candidate set and means the same thing whether
+/// raw scores span 0.004–2 or 40–80. The score is a product of factors spanning
+/// orders of magnitude, so it is standardised in log space; on raw scores one
+/// outlier would squash every other candidate towards the same weight.
+///
+/// A non-positive score has log −∞ and therefore probability 0 (only reachable
+/// through the focus multipliers; the attraction floor keeps default scores
+/// positive). If no score is positive, or the positive ones do not vary, every
+/// eligible candidate is equally likely.
+pub fn softmax_probabilities(scores: &[f64], temperature: f64) -> Vec<f64> {
+    if scores.is_empty() {
+        return Vec::new();
+    }
+    let positive: Vec<bool> = scores.iter().map(|s| s.is_finite() && *s > 0.0).collect();
+    let n_pos = positive.iter().filter(|p| **p).count();
+    if n_pos == 0 {
+        return vec![1.0 / scores.len() as f64; scores.len()];
+    }
+
+    let logs: Vec<f64> = scores
+        .iter()
+        .zip(&positive)
+        .map(|(s, p)| if *p { s.ln() } else { f64::NEG_INFINITY })
+        .collect();
+    let mean = logs.iter().filter(|x| x.is_finite()).sum::<f64>() / n_pos as f64;
+    let var = logs
+        .iter()
+        .filter(|x| x.is_finite())
+        .map(|x| (x - mean).powi(2))
+        .sum::<f64>()
+        / n_pos as f64;
+    let sd = var.sqrt();
+
+    if !(sd > 1e-9) {
+        let p = 1.0 / n_pos as f64;
+        return positive.iter().map(|ok| if *ok { p } else { 0.0 }).collect();
+    }
+
+    let z: Vec<f64> = logs.iter().map(|x| (x - mean) / sd).collect();
+    let z_max = z.iter().cloned().filter(|x| x.is_finite()).fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = z
+        .iter()
+        .map(|zi| if zi.is_finite() { ((zi - z_max) / temperature).exp() } else { 0.0 })
+        .collect();
+    let total: f64 = weights.iter().sum();
+    weights.iter().map(|w| w / total).collect()
+}
+
+/// Draw up to `k` distinct indices with probability proportional to `probs`,
+/// renormalising after each draw. Zero-probability entries are never drawn, so
+/// fewer than `k` indices come back when fewer than `k` are eligible.
+pub fn sample_without_replacement<R: rand::Rng + ?Sized>(
+    probs: &[f64],
+    k: usize,
+    rng: &mut R,
+) -> Vec<usize> {
+    let mut remaining: Vec<(usize, f64)> = probs
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(_, p)| *p > 0.0)
+        .collect();
+    let mut chosen = Vec::with_capacity(k.min(remaining.len()));
+    while chosen.len() < k && !remaining.is_empty() {
+        let total: f64 = remaining.iter().map(|(_, w)| w).sum();
+        let r: f64 = rng.random::<f64>() * total;
+        let mut cumulative = 0.0;
+        // Fall back to the last entry if rounding leaves `r` past the end.
+        let mut pick = remaining.len() - 1;
+        for (pos, (_, w)) in remaining.iter().enumerate() {
+            cumulative += w;
+            if r < cumulative {
+                pick = pos;
+                break;
+            }
+        }
+        chosen.push(remaining.remove(pick).0);
+    }
+    chosen
+}
+
+/// `k` distinct indices drawn uniformly from `0..n`, in draw order (a partial
+/// Fisher–Yates shuffle, so a seeded RNG gives a reproducible draw).
+pub fn uniform_sample_indices<R: rand::Rng + ?Sized>(n: usize, k: usize, rng: &mut R) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..n).collect();
+    let k = k.min(n);
+    for i in 0..k {
+        let j = rng.random_range(i..n);
+        idx.swap(i, j);
+    }
+    idx.truncate(k);
+    idx
 }
 
 impl fmt::Display for SurveyMode {
@@ -89,9 +195,10 @@ impl FromStr for SurveyMode {
             "random" => Ok(SurveyMode::Random),
             "independent" | "none" | "empty" => Ok(SurveyMode::Independent),
             "surrogate" | "ei" => Ok(SurveyMode::Surrogate),
+            "leaderboard" => Ok(SurveyMode::Leaderboard),
             other => Err(format!(
                 "unknown survey mode '{}'; expected one of: pheromone, random, \
-                 independent, surrogate",
+                 independent, surrogate, leaderboard",
                 other
             )),
         }

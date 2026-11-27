@@ -47,8 +47,9 @@
 //!   sampling, so we return `bootstrap` and say so. This is the cold-start case
 //!   for a brand-new project.
 //! * **Scoped.** Calibration is per-project when a project is given, because
-//!   two projects on one hub can have very different corpus geometry. Falls back
-//!   to the global corpus when a project is too small to sample.
+//!   two projects on one hub can have very different corpus geometry. A
+//!   project too small to sample uses `bootstrap`, never the global radius, and
+//!   its k-dist is computed exactly rather than through the vector index.
 
 use crate::config::RadiusConfig;
 use crate::embedding::health::EmbeddingHealth;
@@ -177,6 +178,11 @@ impl RadiusCalibrator {
     ///
     /// Before the first successful calibration this is the bootstrap value, so
     /// callers always get a usable number and never have to handle an `Option`.
+    ///
+    /// A project never borrows the global radius. It used to, which meant that
+    /// on a hub reused for many runs each new project started on geometry
+    /// measured from earlier projects' (denser) corpora, so the first run of a
+    /// session behaved differently from every later one.
     pub async fn radius(&self, scope: &RadiusScope) -> f64 {
         if !self.config.auto {
             return self.config.fixed;
@@ -184,15 +190,67 @@ impl RadiusCalibrator {
         if let Some(hit) = self.cache.read().await.get(scope) {
             return hit.radius;
         }
-        // Fall back to the global calibration before giving up on bootstrap: a
-        // new project on a warm hub is better served by the hub's geometry than
-        // by a hardcoded constant.
-        if !matches!(scope, RadiusScope::Global) {
-            if let Some(global) = self.cache.read().await.get(&RadiusScope::Global) {
-                return global.radius;
-            }
-        }
         self.config.bootstrap
+    }
+
+    /// The radius for `scope` and where it came from, for reporting.
+    pub async fn describe(&self, scope: &RadiusScope) -> (f64, RadiusSource, Option<CalibratedRadius>) {
+        if !self.config.auto {
+            return (self.config.fixed, RadiusSource::Fixed, None);
+        }
+        match self.current(scope).await {
+            Some(c) => (c.radius, c.source, Some(c)),
+            None => (self.config.bootstrap, RadiusSource::Bootstrap, None),
+        }
+    }
+
+    /// Re-measure `scope` if its corpus has reached `min_atoms` and has not
+    /// been measured yet, or has grown by `recalibrate_growth` since it was.
+    ///
+    /// Returns `(radius before, new calibration)` when a calibration ran.
+    /// Driven by corpus growth rather than wall-clock: a two-minute simulated
+    /// run and a two-day real one see the same radius at the same corpus size.
+    pub async fn calibrate_if_grown(
+        &self,
+        pool: &PgPool,
+        scope: &RadiusScope,
+    ) -> Result<Option<(f64, CalibratedRadius)>> {
+        if !self.config.auto {
+            return Ok(None);
+        }
+        let corpus_size = count_embedded_atoms(pool, scope.project_filter()).await?;
+        let needed = self.config.min_atoms.max(self.config.target_neighbours + 1) as i64;
+        if corpus_size < needed {
+            return Ok(None);
+        }
+
+        let due = match self.current(scope).await {
+            // Measured before: re-measure on growth.
+            Some(last) if last.sampled > 0 => {
+                corpus_size as f64 >= last.corpus_size as f64 * self.config.recalibrate_growth
+            }
+            // Never measured (or only ever bootstrapped): measure now.
+            _ => true,
+        };
+        if !due {
+            return Ok(None);
+        }
+
+        let before = self.radius(scope).await;
+        let after = self.calibrate(pool, scope).await?;
+        Ok(Some((before, after)))
+    }
+
+    /// Recalibrate only the hub-wide radius. Projects are recalibrated on
+    /// growth by the embedding worker, which also keeps their stored novelty
+    /// consistent with the new radius; doing it here on a timer would change a
+    /// project's radius mid-run behind the worker's back.
+    pub async fn calibrate_global(&self, pool: &PgPool) -> Result<()> {
+        if !self.config.auto {
+            return Ok(());
+        }
+        self.calibrate(pool, &RadiusScope::Global).await?;
+        Ok(())
     }
 
     /// Full calibration record for `scope`, if one has been computed.
@@ -431,6 +489,58 @@ async fn kth_neighbour_distance_quantile(
 ) -> Result<Option<(f64, i64)>> {
     // The k-th nearest *other* atom is at offset k-1 once self is excluded.
     let offset = k.saturating_sub(1) as i64;
+
+    // Project scope is computed exactly over a materialised copy of the
+    // project's atoms. Against the table itself the planner uses the HNSW
+    // index, which returns the ~40 nearest atoms hub-wide and only then
+    // filters by project: once other projects' atoms crowd a neighbourhood,
+    // the k-th in-project neighbour is missed or wrong. A materialised CTE
+    // cannot use the index, so every distance is computed.
+    if project_id.is_some() {
+        let row = sqlx::query(
+            "WITH proj AS MATERIALIZED (
+                 SELECT atom_id, embedding FROM atoms
+                 WHERE embedding IS NOT NULL
+                   AND embedding_status = 'ready'
+                   AND NOT embedding_degraded
+                   AND NOT retracted AND NOT archived
+                   AND project_id = $1
+             ),
+             sample AS (
+                 SELECT atom_id, embedding FROM proj
+                 ORDER BY random()
+                 LIMIT $2
+             ),
+             kdist AS (
+                 SELECT (
+                     SELECT p.embedding <=> s.embedding
+                     FROM proj p
+                     WHERE p.atom_id <> s.atom_id
+                     ORDER BY p.embedding <=> s.embedding
+                     OFFSET $3 LIMIT 1
+                 ) AS d
+                 FROM sample s
+             )
+             SELECT
+                 percentile_cont($4) WITHIN GROUP (ORDER BY d) AS quantile,
+                 COUNT(d) AS sampled
+             FROM kdist",
+        )
+        .bind(project_id)
+        .bind(sample_size as i64)
+        .bind(offset)
+        .bind(percentile)
+        .fetch_optional(pool)
+        .await?;
+
+        let Some(row) = row else { return Ok(None) };
+        let sampled: i64 = row.try_get("sampled").unwrap_or(0);
+        let quantile: Option<f64> = row.try_get("quantile").unwrap_or(None);
+        return match quantile {
+            Some(q) if sampled > 0 => Ok(Some((q, sampled))),
+            _ => Ok(None),
+        };
+    }
 
     let row = sqlx::query(
         "WITH sample AS (

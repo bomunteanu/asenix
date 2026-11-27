@@ -20,6 +20,7 @@ mod capsule_tests;
 mod self_check_tests;
 mod space_expansion_tests;
 mod survey_mode_tests;
+mod pheromone_worker_tests;
 
 use axum::Router;
 use axum::http::{Request, Method};
@@ -37,8 +38,31 @@ use asenix::storage::LocalStorage;
 
 /// Default test database URL, overridable via DATABASE_URL env var.
 pub fn test_database_url() -> String {
-    env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string())
+    let url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string());
+    assert_disposable_database(&url);
+    url
+}
+
+/// Refuse to touch a database whose name does not mark it as disposable.
+///
+/// Integration tests TRUNCATE on entry. A `DATABASE_URL` left pointing at a
+/// real database would empty it, so every URL a test connects to with intent
+/// to truncate goes through this first.
+pub fn assert_disposable_database(database_url: &str) {
+    let name = database_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    assert!(
+        name.ends_with("_test"),
+        "refusing to TRUNCATE database '{}': only databases whose name ends in \
+         _test may be used by the test suite",
+        name
+    );
 }
 
 /// The canonical test config.

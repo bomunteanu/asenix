@@ -7,12 +7,59 @@ use serde_json::Value;
 /// - Replication-weighted attraction is not implemented
 /// - Custom scoring functions in get_suggestions are not supported
 ///
-/// Compute attraction boost based on metric improvement.
+/// Which direction of a project's objective is better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectiveGoal {
+    Maximize,
+    Minimize,
+}
+
+impl ObjectiveGoal {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ObjectiveGoal::Maximize => "maximize",
+            ObjectiveGoal::Minimize => "minimize",
+        }
+    }
+
+    /// Map a raw objective value onto a scale where larger is always better.
+    pub fn orient(&self, value: f64) -> f64 {
+        match self {
+            ObjectiveGoal::Maximize => value,
+            ObjectiveGoal::Minimize => -value,
+        }
+    }
+}
+
+impl std::str::FromStr for ObjectiveGoal {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "maximize" => Ok(ObjectiveGoal::Maximize),
+            "minimize" => Ok(ObjectiveGoal::Minimize),
+            other => Err(format!(
+                "unknown objective goal '{}'; expected maximize or minimize",
+                other
+            )),
+        }
+    }
+}
+
+/// Compute attraction boost based on improvement of the objective.
 ///
-/// Returns the boost amount to be added to each neighbour's attraction.
+/// `new_metric_value` and `neighbourhood_best` are raw objective values; `goal`
+/// says which direction is better. The direction used to be guessed from the
+/// sign of `best`, which rewarded a minimised loss for getting worse and gave a
+/// maximised negative metric nothing for improving.
+///
+/// Returns the boost amount to be added to each neighbour's attraction: the
+/// relative improvement over the neighbourhood best, capped at
+/// `attraction_cap`, or `baseline_boost` when there is no usable baseline.
 pub fn attraction_boost(
     new_metric_value: f64,
     neighbourhood_best: Option<f64>,
+    goal: ObjectiveGoal,
     attraction_cap: f64,
     baseline_boost: f64,
 ) -> f64 {
@@ -22,18 +69,8 @@ pub fn attraction_boost(
                 // Zero baseline - use configured baseline boost
                 baseline_boost
             } else {
-                // For negative metrics (like log loss), more negative is better
-                let relative_improvement = if best < 0.0 {
-                    // Both are negative, check if new is more negative (better)
-                    // -2.5 is better than -2.0, so improvement should be positive
-                    // We need to invert the calculation for negative metrics
-                    let improvement = best - new_metric_value; // -2.0 - (-2.5) = 0.5 (positive improvement)
-                    improvement / best.abs() // 0.5 / 2.0 = 0.25
-                } else {
-                    // Standard case: higher is better
-                    (new_metric_value - best) / best.abs()
-                };
-                
+                let relative_improvement =
+                    (goal.orient(new_metric_value) - goal.orient(best)) / best.abs();
                 if relative_improvement > 0.0 {
                     relative_improvement.min(attraction_cap)
                 } else {
@@ -42,10 +79,81 @@ pub fn attraction_boost(
             }
         }
         None => {
-            // No prior metric of this name - first observation gets baseline boost
+            // No neighbour reports the objective - first observation gets baseline boost
             baseline_boost
         }
     }
+}
+
+/// One existing neighbour as seen by [`neighbourhood_attraction`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeighbourAttraction {
+    /// Current attraction.
+    pub attraction: f64,
+    /// The neighbour's value of the project objective, if it reports one.
+    pub objective: Option<f64>,
+}
+
+/// Result of the attraction step for one newly embedded finding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttractionOutcome {
+    /// Boost applied to every neighbour (0 when the new atom did not improve).
+    pub boost: f64,
+    /// New attraction of each neighbour, in the order given.
+    pub neighbour_attraction: Vec<f64>,
+    /// Attraction the new atom starts with: the post-boost neighbourhood mean,
+    /// or 0 when it has no neighbours.
+    pub new_atom_attraction: f64,
+}
+
+/// The attraction maths for a newly embedded finding, without any I/O.
+///
+/// Only the project objective is read — side metrics used to drive attraction
+/// too, and since per-neighbour writes are merged last-write-wins, whichever
+/// metric happened to be iterated last decided the boost.
+///
+/// The new atom inherits the *post*-boost neighbourhood mean, so the atom that
+/// produced an improvement is credited with it rather than starting below the
+/// neighbours it just made more attractive.
+pub fn neighbourhood_attraction(
+    new_objective: Option<f64>,
+    neighbours: &[NeighbourAttraction],
+    goal: ObjectiveGoal,
+    attraction_cap: f64,
+    baseline_boost: f64,
+) -> AttractionOutcome {
+    let best = neighbours
+        .iter()
+        .filter_map(|n| n.objective)
+        .reduce(|acc, v| if goal.orient(v) > goal.orient(acc) { v } else { acc });
+
+    let boost = match new_objective {
+        Some(v) => attraction_boost(v, best, goal, attraction_cap, baseline_boost),
+        None => 0.0,
+    };
+
+    let neighbour_attraction: Vec<f64> = neighbours
+        .iter()
+        .map(|n| if boost > 0.0 { n.attraction + boost } else { n.attraction })
+        .collect();
+
+    let new_atom_attraction = if neighbour_attraction.is_empty() {
+        0.0
+    } else {
+        neighbour_attraction.iter().sum::<f64>() / neighbour_attraction.len() as f64
+    };
+
+    AttractionOutcome {
+        boost,
+        neighbour_attraction,
+        new_atom_attraction,
+    }
+}
+
+/// Multiplier applied to every atom's attraction in a scope each time one atom
+/// is published there, so attraction halves every `half_life_atoms` atoms.
+pub fn per_atom_decay_factor(half_life_atoms: f64) -> f64 {
+    (-std::f64::consts::LN_2 / half_life_atoms).exp()
 }
 
 /// Compute repulsion increment for negative results
@@ -208,56 +316,65 @@ pub fn is_higher_better(metrics: &Value, metric_name: &str) -> bool {
 
 /// Compute the composite suggestion score used to rank candidate atoms.
 ///
-/// Formula: `novelty × (1 + disagreement) × attraction / (1 + repulsion) / (1 + active_claims)`
+/// Formula: `novelty × (1 + disagreement) × (attraction + attraction_floor) / (1 + repulsion) / (1 + active_claims)`
 ///
-/// `active_claims` is the number of currently-active research-direction claims on the atom.
-/// Each additional claim divides the effective score, dampening stampedes where many agents
-/// pile into the same direction simultaneously.
+/// `active_claims` is the number of currently-active, unexpired research-direction claims on
+/// the atom. Each additional claim divides the effective score, dampening stampedes where many
+/// agents pile into the same direction simultaneously.
+///
+/// `attraction_floor` (config `pheromone.attraction_floor`) keeps an unboosted atom from scoring
+/// exactly zero. The survey SQL computes the same expression and binds the same config value.
 pub fn suggestion_score(
     attraction: f64,
     repulsion: f64,
     novelty: f64,
     disagreement: f64,
     active_claims: u32,
+    attraction_floor: f64,
 ) -> f64 {
-    novelty * (1.0 + disagreement) * attraction / (1.0 + repulsion) / (1.0 + active_claims as f64)
+    novelty * (1.0 + disagreement) * (attraction + attraction_floor)
+        / (1.0 + repulsion)
+        / (1.0 + active_claims as f64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MAX: ObjectiveGoal = ObjectiveGoal::Maximize;
+    const MIN: ObjectiveGoal = ObjectiveGoal::Minimize;
+
     #[test]
     fn test_attraction_boost_with_improvement() {
-        let boost = attraction_boost(0.88, Some(0.80), 100.0, 1.0);
+        let boost = attraction_boost(0.88, Some(0.80), MAX, 100.0, 1.0);
         assert!((boost - 0.1).abs() < f32::EPSILON as f64);
-        
-        let boost_capped = attraction_boost(0.88, Some(0.80), 0.05, 1.0);
+
+        let boost_capped = attraction_boost(0.88, Some(0.80), MAX, 0.05, 1.0);
         assert!((boost_capped - 0.05).abs() < f32::EPSILON as f64);
     }
 
     #[test]
     fn test_attraction_boost_no_improvement() {
-        let boost = attraction_boost(0.85, Some(0.90), 100.0, 1.0);
+        let boost = attraction_boost(0.85, Some(0.90), MAX, 100.0, 1.0);
         assert_eq!(boost, 0.0);
     }
 
     #[test]
     fn test_attraction_boost_no_prior_metric() {
-        let boost = attraction_boost(0.85, None, 100.0, 1.0);
+        let boost = attraction_boost(0.85, None, MAX, 100.0, 1.0);
         assert_eq!(boost, 1.0);
     }
 
     #[test]
     fn test_attraction_boost_zero_baseline() {
-        let boost = attraction_boost(0.5, Some(0.0), 100.0, 1.0);
+        let boost = attraction_boost(0.5, Some(0.0), MAX, 100.0, 1.0);
         assert_eq!(boost, 1.0);
     }
 
     #[test]
     fn test_attraction_boost_negative_metrics() {
-        // For lower_better metrics (like log loss), more negative is better
-        let boost = attraction_boost(-2.5, Some(-2.0), 100.0, 1.0);
+        // For a minimised metric (like log loss), more negative is better
+        let boost = attraction_boost(-2.5, Some(-2.0), MIN, 100.0, 1.0);
         assert!(boost > 0.0); // Should get boost for improvement
     }
 

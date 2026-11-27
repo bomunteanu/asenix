@@ -1,0 +1,74 @@
+# Hub configuration for the stage-0 simulation (scripted colonies, no LLM).
+#
+# Start through the env wrapper so the hub can only reach the dedicated
+# stage-0 database:
+#   scripts/stage0_env.sh target/release/asenix-server --config config.stage0.toml
+#
+# Differences from config.toml, and why:
+#   - port 3100, so it cannot collide with a hub on 3000;
+#   - bounty and metrics-collector workers off: both run on wall-clock timers,
+#     and the bounty worker would publish atoms into a running colony;
+#   - candidate cap 1000, so the pheromone arm samples over the whole corpus of
+#     a ~400-atom run instead of its top 100;
+#   - radius calibrated per project from 10 atoms, floor 0.001 so a dense
+#     corpus is measured rather than clamped, and a sample larger than any
+#     project so the measurement is exact and deterministic.
+
+[hub]
+name = "asenix-stage0"
+domain = "stage0"
+listen_address = "127.0.0.1:3100"
+artifact_storage_path = "./target/stage0-artifacts"
+max_artifact_blob_bytes = 104857600
+max_artifact_storage_per_agent_bytes = 1073741824
+embedding_endpoint = "http://localhost:8080/embed"
+embedding_model = "local"
+embedding_dimension = 384
+structured_vector_reserved_dims = 256
+dims_per_numeric_key = 4
+dims_per_categorical_key = 16
+
+[pheromone]
+decay_half_life_atoms = 50
+attraction_cap = 100.0
+disagreement_threshold = 0.5
+exploration_samples = 10
+attraction_floor = 0.05
+survey_candidate_cap = 1000
+
+[radius]
+auto = true
+target_neighbours = 5
+sample_size = 100000
+percentile = 0.5
+min = 0.001
+max = 1.0
+bootstrap = 0.75
+min_atoms = 10
+recalibrate_growth = 1.25
+recalibrate_interval_minutes = 525600   # one year: the global radius is unused here, and each tick samples the whole table
+
+[trust]
+reliability_threshold = 0.3
+independence_ancestry_depth = 5
+probation_atom_count = 10
+max_atoms_per_hour = 100000
+
+[workers]
+embedding_pool_size = 32
+decay_interval_minutes = 60
+claim_ttl_hours = 24
+staleness_check_interval_minutes = 30
+bounty_enabled = false
+bounty_needed_novelty_threshold = 0.7
+bounty_sparse_region_max_atoms = 3
+lifecycle_check_interval_minutes = 1
+metrics_collector_enabled = false
+metrics_collection_interval_seconds = 30
+frontier_diversity_k = 8
+
+[acceptance]
+required_provenance_fields = []
+
+[mcp]
+allowed_origins = ["http://127.0.0.1:3100", "http://localhost:3100"]

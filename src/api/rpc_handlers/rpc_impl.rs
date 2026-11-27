@@ -1295,62 +1295,122 @@ struct ScoredAtom {
 
 // ── Survey helpers ────────────────────────────────────────────────────────────
 
+/// The `candidate_cap` highest-scoring atoms by the pheromone product.
+///
+/// The score is the same expression as [`crate::domain::pheromone::suggestion_score`],
+/// with `attraction_floor` bound from config. Only claims that are active *and*
+/// unexpired damp it: `active` is cleared lazily, so an expired claim used to
+/// keep damping until the next `claim` call or the 5-minute expiry sweep.
+/// Ties are broken oldest-first so a seeded survey sees a stable order.
 async fn fetch_scored_atoms(
     pool: &sqlx::PgPool,
     domain: &str,
     project_id: Option<&str>,
     query_text: &Option<String>,
+    attraction_floor: f64,
+    candidate_cap: usize,
 ) -> Result<Vec<ScoredAtom>> {
-    const SCORE_EXPR: &str = "
-        (a.ph_novelty * (1.0 + a.ph_disagreement) * a.ph_attraction
-          / (1.0 + a.ph_repulsion)
-          / (1.0 + COALESCE(c.claim_count, 0)))";
-
-    if let Some(q) = query_text {
-        let sql = format!(
-            "SELECT a.atom_id, a.type, a.statement, a.conditions, a.metrics,
-             a.lifecycle, a.repl_exact,
-             a.ph_novelty, a.ph_attraction, a.ph_repulsion, a.ph_disagreement,
-             {SCORE_EXPR} AS score
-             FROM atoms a
-             LEFT JOIN (
-               SELECT atom_id, COUNT(*) AS claim_count FROM claims WHERE active = true GROUP BY atom_id
-             ) c ON a.atom_id = c.atom_id
-             WHERE NOT a.archived AND NOT a.retracted AND a.domain = $1
-               AND a.project_id IS NOT DISTINCT FROM $3
-               AND a.statement ILIKE $2
-             ORDER BY score DESC LIMIT 100"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(domain)
-            .bind(format!("%{}%", q))
-            .bind(project_id)
-            .fetch_all(pool)
-            .await
-            .map_err(MoteError::Database)?;
-        return rows_to_scored_atoms(rows);
-    }
-
-    let sql = format!(
+    let rows = sqlx::query(
         "SELECT a.atom_id, a.type, a.statement, a.conditions, a.metrics,
          a.lifecycle, a.repl_exact,
          a.ph_novelty, a.ph_attraction, a.ph_repulsion, a.ph_disagreement,
-         {SCORE_EXPR} AS score
+         (a.ph_novelty * (1.0 + a.ph_disagreement) * (a.ph_attraction + $3)
+           / (1.0 + a.ph_repulsion)
+           / (1.0 + COALESCE(c.claim_count, 0)))::float8 AS score
          FROM atoms a
          LEFT JOIN (
-           SELECT atom_id, COUNT(*) AS claim_count FROM claims WHERE active = true GROUP BY atom_id
+           SELECT atom_id, COUNT(*) AS claim_count FROM claims
+           WHERE active = true AND expires_at > NOW()
+           GROUP BY atom_id
          ) c ON a.atom_id = c.atom_id
          WHERE NOT a.archived AND NOT a.retracted AND a.domain = $1
            AND a.project_id IS NOT DISTINCT FROM $2
-         ORDER BY score DESC LIMIT 100"
-    );
-    let rows = sqlx::query(&sql)
-        .bind(domain)
-        .bind(project_id)
-        .fetch_all(pool)
-        .await
-        .map_err(MoteError::Database)?;
+           AND ($5::text IS NULL OR a.statement ILIKE $5)
+         ORDER BY score DESC, a.created_at ASC, a.atom_id ASC
+         LIMIT $4",
+    )
+    .bind(domain)
+    .bind(project_id)
+    .bind(attraction_floor)
+    .bind(candidate_cap as i64)
+    .bind(query_text.as_ref().map(|q| format!("%{}%", q)))
+    .fetch_all(pool)
+    .await
+    .map_err(MoteError::Database)?;
     rows_to_scored_atoms(rows)
+}
+
+/// Every live atom in scope, oldest first, with no ranking — the `random`
+/// arm's population. Sampling happens in Rust so a survey `seed` applies.
+async fn fetch_project_corpus(
+    pool: &sqlx::PgPool,
+    domain: &str,
+    project_id: Option<&str>,
+    query_text: &Option<String>,
+) -> Result<Vec<ScoredAtom>> {
+    let rows = sqlx::query(
+        "SELECT a.atom_id, a.type, a.statement, a.conditions, a.metrics,
+         a.lifecycle, a.repl_exact,
+         a.ph_novelty, a.ph_attraction, a.ph_repulsion, a.ph_disagreement,
+         0.0::float8 AS score
+         FROM atoms a
+         WHERE NOT a.archived AND NOT a.retracted AND a.domain = $1
+           AND a.project_id IS NOT DISTINCT FROM $2
+           AND ($3::text IS NULL OR a.statement ILIKE $3)
+         ORDER BY a.created_at ASC, a.atom_id ASC",
+    )
+    .bind(domain)
+    .bind(project_id)
+    .bind(query_text.as_ref().map(|q| format!("%{}%", q)))
+    .fetch_all(pool)
+    .await
+    .map_err(MoteError::Database)?;
+    rows_to_scored_atoms(rows)
+}
+
+/// The `limit` best atoms by the project's objective, oriented so larger is
+/// better, among atoms that report it. `score` carries the oriented value.
+/// Ties go to the newest atom. Returns the atoms and how many reported the
+/// objective at all.
+async fn fetch_leaderboard(
+    pool: &sqlx::PgPool,
+    domain: &str,
+    project_id: Option<&str>,
+    query_text: &Option<String>,
+    limit: usize,
+) -> Result<(Vec<ScoredAtom>, i64)> {
+    let (metric_key, goal) =
+        crate::db::queries::get_project_objective(pool, project_id).await?;
+    let orient = goal.orient(1.0);
+
+    let rows = sqlx::query(&format!(
+        "SELECT ranked.*, COUNT(*) OVER () AS reporting FROM (
+             SELECT a.atom_id, a.type, a.statement, a.conditions, a.metrics,
+                    a.lifecycle, a.repl_exact, a.created_at,
+                    a.ph_novelty, a.ph_attraction, a.ph_repulsion, a.ph_disagreement,
+                    ({value}) * $4 AS score
+             FROM atoms a
+             WHERE NOT a.archived AND NOT a.retracted AND a.domain = $1
+               AND a.project_id IS NOT DISTINCT FROM $2
+               AND ($6::text IS NULL OR a.statement ILIKE $6)
+         ) ranked
+         WHERE score IS NOT NULL
+         ORDER BY score DESC, created_at DESC, atom_id DESC
+         LIMIT $5",
+        value = metric_value_sql("$3")
+    ))
+    .bind(domain)
+    .bind(project_id)
+    .bind(&metric_key)
+    .bind(orient)
+    .bind(limit as i64)
+    .bind(query_text.as_ref().map(|q| format!("%{}%", q)))
+    .fetch_all(pool)
+    .await
+    .map_err(MoteError::Database)?;
+
+    let reporting: i64 = rows.first().map(|r| r.get("reporting")).unwrap_or(0);
+    Ok((rows_to_scored_atoms(rows)?, reporting))
 }
 
 fn rows_to_scored_atoms(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<ScoredAtom>> {
@@ -1413,58 +1473,37 @@ fn apply_focus_weights(atoms: &mut Vec<ScoredAtom>, focus: &Option<String>) {
     }
 }
 
-fn temperature_sample(atoms: &[ScoredAtom], temperature: f64, limit: usize) -> Vec<ScoredAtom> {
-    if temperature <= 0.01 {
-        return atoms.iter().take(limit).cloned().collect();
-    }
+/// Pick `limit` atoms for the pheromone arm.
+///
+/// `temperature` is in standard deviations of the candidates' log-scores (see
+/// [`crate::domain::survey::softmax_probabilities`]). At or below 0.01 the
+/// pick is the deterministic top `limit` by score *after* the seen-penalty and
+/// focus weights — it used to return fetch order, which ignored both.
+///
+/// Each pick carries its single-draw probability under the softmax, or `None`
+/// when the pick was deterministic.
+fn temperature_sample<R: rand::Rng + ?Sized>(
+    atoms: &[ScoredAtom],
+    temperature: f64,
+    limit: usize,
+    rng: &mut R,
+) -> Vec<(ScoredAtom, Option<f64>)> {
     if atoms.is_empty() {
         return vec![];
     }
-    let max_score = atoms.iter().map(|a| a.score).fold(f64::NEG_INFINITY, f64::max);
-    let weights: Vec<f64> = atoms
-        .iter()
-        .map(|a| ((a.score - max_score) / temperature).exp())
-        .collect();
-    let total: f64 = weights.iter().sum();
-    if total == 0.0 {
-        return atoms.iter().take(limit).cloned().collect();
+    if temperature <= 0.01 {
+        let mut sorted: Vec<&ScoredAtom> = atoms.iter().collect();
+        // Stable: equal scores keep the fetch order (oldest first).
+        sorted.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        return sorted.into_iter().take(limit).map(|a| (a.clone(), None)).collect();
     }
 
-    use rand::Rng as _;
-    let mut rng = rand::rng();
-    let mut selected = Vec::with_capacity(limit);
-    let mut remaining: Vec<(usize, f64)> = weights
-        .iter()
-        .enumerate()
-        .map(|(i, &w)| (i, w / total))
-        .collect();
-
-    for _ in 0..limit.min(remaining.len()) {
-        let r: f64 = rng.random();
-        let mut cumulative = 0.0;
-        let mut chosen = 0;
-        for (idx, (i, w)) in remaining.iter().enumerate() {
-            cumulative += w;
-            if cumulative >= r {
-                chosen = idx;
-                selected.push(atoms[*i].clone());
-                break;
-            }
-        }
-        if chosen < remaining.len() {
-            remaining.remove(chosen);
-        } else if !remaining.is_empty() {
-            let last = remaining.len() - 1;
-            let i = remaining[last].0;
-            selected.push(atoms[i].clone());
-            remaining.remove(last);
-        }
-        let new_total: f64 = remaining.iter().map(|(_, w)| w).sum();
-        if new_total > 0.0 {
-            remaining.iter_mut().for_each(|(_, w)| *w /= new_total);
-        }
-    }
-    selected
+    let scores: Vec<f64> = atoms.iter().map(|a| a.score).collect();
+    let probs = crate::domain::survey::softmax_probabilities(&scores, temperature);
+    crate::domain::survey::sample_without_replacement(&probs, limit, rng)
+        .into_iter()
+        .map(|i| (atoms[i].clone(), Some(probs[i])))
+        .collect()
 }
 
 fn generate_context_hint(atom: &ScoredAtom) -> String {
@@ -1567,27 +1606,48 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
     let query_text = optional_string(&params, "query");
     let temperature: f64 = params["temperature"].as_f64().unwrap_or(1.0);
     let limit: usize = params["limit"].as_i64().unwrap_or(10) as usize;
+    // Optional: makes every random choice in this survey reproducible.
+    let mut rng: rand::rngs::StdRng = {
+        use rand::SeedableRng as _;
+        match params["seed"].as_u64() {
+            Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
+            None => rand::rngs::StdRng::from_os_rng(),
+        }
+    };
+    let floor = state.config.pheromone.attraction_floor;
+    let cap = state.config.pheromone.survey_candidate_cap;
 
     // Which discovery mechanism this project's agents get. Read from the
     // project rather than from the request so an agent cannot pick its own
     // experimental arm. See `crate::domain::survey`.
     let mode = survey_mode_for_project(&state.pool, project_id.as_deref()).await?;
 
-    let selected = match mode {
+    // Each pick carries its single-draw probability, or `None` when the arm
+    // chose deterministically. `candidate_count` is the population it chose from.
+    let (selected, candidate_count): (Vec<(ScoredAtom, Option<f64>)>, usize) = match mode {
         // The no-coordination floor: agents publish into the hub but never
         // discover each other through it.
-        SurveyMode::Independent => Vec::new(),
+        SurveyMode::Independent => (Vec::new(), 0),
 
         SurveyMode::Random => {
-            // Same corpus, same seen-penalty, no stigmergic ranking. Scores are
-            // replaced with uniform noise *before* the penalty so the penalty
-            // still has something to act on.
-            let mut atoms =
-                fetch_scored_atoms(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
-            randomise_scores(&mut atoms);
-            apply_seen_penalty(&mut atoms, &state.pool, &agent_id).await?;
-            atoms.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-            atoms.into_iter().take(limit).collect()
+            // The whole corpus, uniformly, with no seen-penalty and no ranking.
+            let atoms =
+                fetch_project_corpus(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
+            let n = atoms.len();
+            let p = if n > 0 { Some(1.0 / n as f64) } else { None };
+            let picks = crate::domain::survey::uniform_sample_indices(n, limit, &mut rng)
+                .into_iter()
+                .map(|i| (atoms[i].clone(), p))
+                .collect();
+            (picks, n)
+        }
+
+        SurveyMode::Leaderboard => {
+            // Greedy baseline: the best results so far by the objective. No
+            // pheromone, no seen-penalty, claims ignored.
+            let (atoms, reporting) =
+                fetch_leaderboard(&state.pool, &domain, project_id.as_deref(), &query_text, limit).await?;
+            (atoms.into_iter().map(|a| (a, None)).collect(), reporting as usize)
         }
 
         SurveyMode::Surrogate => {
@@ -1595,8 +1655,9 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
             // rather than by the hand-scaled pheromone product. The seen
             // penalty still applies — it is per-agent bookkeeping, not part of
             // the ranking signal being ablated.
-            let mut atoms =
-                fetch_scored_atoms(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
+            let mut atoms = fetch_scored_atoms(
+                &state.pool, &domain, project_id.as_deref(), &query_text, floor, cap,
+            ).await?;
             score_by_expected_improvement(
                 &state.pool,
                 &state.radius_calibrator,
@@ -1607,13 +1668,15 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
             .await?;
             apply_seen_penalty(&mut atoms, &state.pool, &agent_id).await?;
             atoms.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-            atoms.into_iter().take(limit).collect()
+            let n = atoms.len();
+            (atoms.into_iter().take(limit).map(|a| (a, None)).collect(), n)
         }
 
         SurveyMode::Pheromone => {
             // 1. Fetch scored atoms from DB (scoped to project if provided)
-            let mut atoms =
-                fetch_scored_atoms(&state.pool, &domain, project_id.as_deref(), &query_text).await?;
+            let mut atoms = fetch_scored_atoms(
+                &state.pool, &domain, project_id.as_deref(), &query_text, floor, cap,
+            ).await?;
 
             // 2. Apply per-agent seen penalty
             apply_seen_penalty(&mut atoms, &state.pool, &agent_id).await?;
@@ -1621,13 +1684,14 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
             // 3. Apply focus-mode weight modifiers
             apply_focus_weights(&mut atoms, &focus);
 
-            // 4. Sample with temperature
-            temperature_sample(&atoms, temperature, limit)
+            // 4. Sample with temperature over standardised log-scores
+            let n = atoms.len();
+            (temperature_sample(&atoms, temperature, limit, &mut rng), n)
         }
     };
 
     // 5. Build response with context hints
-    let suggestions: Vec<Value> = selected.iter().map(|atom| {
+    let suggestions: Vec<Value> = selected.iter().map(|(atom, probability)| {
         let context = generate_context_hint(atom);
         json!({
             "atom_id":    atom.atom_id,
@@ -1644,6 +1708,9 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
                 "disagreement": atom.ph_disagreement,
             },
             "score":   atom.score,
+            // Probability this atom had of being the first draw, under the
+            // arm's sampling distribution; null when the arm is deterministic.
+            "probability": probability,
             "context": context,
         })
     }).collect();
@@ -1654,7 +1721,11 @@ pub async fn handle_survey(state: &AppState, params: Option<Value>) -> Result<Va
     // Echo the arm back. Every survey response in an ablation run is then
     // self-describing, so a results file can be audited after the fact rather
     // than trusted to have been configured correctly at launch.
-    Ok(json!({ "suggestions": suggestions, "survey_mode": mode.as_str() }))
+    Ok(json!({
+        "suggestions": suggestions,
+        "survey_mode": mode.as_str(),
+        "candidate_count": candidate_count,
+    }))
 }
 
 /// The project's configured arm, or the default for an unscoped survey.
@@ -1866,18 +1937,6 @@ async fn project_objective(
         Some(r) => (r.get("objective_metric"), r.get("objective_goal")),
         None => ("accuracy".to_string(), "maximize".to_string()),
     })
-}
-
-/// Replace pheromone scores with uniform noise, keeping everything else.
-///
-/// This is the `random` arm's whole implementation: same atoms, same fields,
-/// same downstream path — only the ordering signal is destroyed.
-fn randomise_scores(atoms: &mut [ScoredAtom]) {
-    use rand::Rng;
-    let mut rng = rand::rng();
-    for atom in atoms.iter_mut() {
-        atom.score = rng.random::<f64>();
-    }
 }
 
 /// get_atom — fetch a single atom with full pheromone + edge data

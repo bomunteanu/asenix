@@ -24,6 +24,7 @@ mod condition_tests;
 mod config_tests;
 mod error_tests;
 mod radius_calibration_tests;
+mod survey_sampling_tests;
 
 /// The canonical test config, loaded from `tests/test_config.toml`.
 ///
@@ -33,5 +34,25 @@ mod radius_calibration_tests;
 pub fn test_config() -> asenix::config::Config {
     asenix::config::Config::load_from_file(&std::path::PathBuf::from("tests/test_config.toml"))
         .expect("tests/test_config.toml must parse; keep it in sync with config::Config")
+}
+
+/// Refuse to touch a database whose name does not mark it as disposable.
+///
+/// Several suites TRUNCATE on entry. A `DATABASE_URL` left pointing at a real
+/// database would empty it, so every such setup goes through this first.
+pub fn assert_disposable_database(database_url: &str) {
+    let name = database_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    assert!(
+        name.ends_with("_test"),
+        "refusing to TRUNCATE database '{}': only databases whose name ends in \
+         _test may be used by the test suite",
+        name
+    );
 }
 mod artifact_tests;

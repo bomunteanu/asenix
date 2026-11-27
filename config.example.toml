@@ -41,7 +41,9 @@ auto = true
 # Raise for broader, better-connected neighbourhoods; lower for tighter ones.
 target_neighbours = 5
 
-# How often to re-measure. The radius drifts slowly, so this can be generous.
+# How often to re-measure the hub-wide radius. Each project is re-measured by
+# the embedding worker instead, at min_atoms and then whenever its embedded
+# corpus has grown by recalibrate_growth.
 recalibrate_interval_minutes = 15
 
 # --- Safety rails; defaults are usually right ---------------------------------
@@ -51,7 +53,8 @@ recalibrate_interval_minutes = 15
 # min = 0.05              # floor, so near-duplicate corpora cannot collapse it to ~0
 # max = 1.0               # ceiling (cosine distance maxes at 2.0)
 # bootstrap = 0.75        # radius used before there are enough atoms to measure
-# min_atoms = 25          # embedded atoms required before measuring
+# min_atoms = 10          # embedded atoms required before measuring
+# recalibrate_growth = 1.25  # re-measure a project when its corpus grows 25%
 
 [trust]
 reliability_threshold = 0.3

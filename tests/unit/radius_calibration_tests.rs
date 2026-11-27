@@ -26,6 +26,7 @@ async fn setup_test_db() -> PgPool {
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
         "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string()
     });
+    crate::assert_disposable_database(&database_url);
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
@@ -423,11 +424,12 @@ async fn radius_reads_are_served_from_cache() {
     );
 }
 
-/// A project with no calibration of its own inherits the hub's, which is a better
-/// guess than the hardcoded bootstrap constant.
+/// A project with no calibration of its own uses the bootstrap value, never the
+/// hub's. Inheriting the global radius meant that on a hub reused for many runs
+/// each new project started on geometry measured from earlier projects.
 #[serial]
 #[tokio::test]
-async fn uncalibrated_project_inherits_the_global_radius() {
+async fn uncalibrated_project_uses_bootstrap_not_the_global_radius() {
     let pool = setup_test_db().await;
     insert_orthogonal_corpus(&pool, 30, None).await;
 
@@ -439,14 +441,176 @@ async fn uncalibrated_project_inherits_the_global_radius() {
     }));
 
     calibrator.calibrate(&pool, &RadiusScope::Global).await.unwrap();
+    assert!((calibrator.radius(&RadiusScope::Global).await - 1.0).abs() < 1e-6);
 
-    let inherited = calibrator
+    let project = calibrator
         .radius(&RadiusScope::Project("never-calibrated".into()))
         .await;
+    assert_eq!(project, 0.75, "a project must not borrow the global radius");
+}
+
+/// Projects are calibrated from `min_atoms` and then on growth, not on a timer.
+#[serial]
+#[tokio::test]
+async fn calibrate_if_grown_measures_at_min_atoms_and_then_on_growth() {
+    let pool = setup_test_db().await;
+    sqlx::query(
+        "INSERT INTO projects (project_id, name, slug, created_at)
+         VALUES ('proj_grow', 'Grow', 'grow', NOW()) ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let scope = RadiusScope::Project("proj_grow".into());
+    let calibrator = RadiusCalibrator::new(config(|c| {
+        c.min_atoms = 10;
+        c.target_neighbours = 3;
+        c.recalibrate_growth = 1.25;
+        c.bootstrap = 0.75;
+        c.max = 2.0;
+    }));
+
+    for i in 0..9 {
+        insert_atom(&pool, &format!("g-{}", i), Some("proj_grow"), basis_vector(i)).await;
+    }
+    assert!(calibrator.calibrate_if_grown(&pool, &scope).await.unwrap().is_none(), "9 < min_atoms");
+    assert_eq!(calibrator.radius(&scope).await, 0.75);
+
+    insert_atom(&pool, "g-9", Some("proj_grow"), basis_vector(9)).await;
+    let (before, after) = calibrator.calibrate_if_grown(&pool, &scope).await.unwrap().expect("10 atoms: measure");
+    assert_eq!(before, 0.75);
+    assert_eq!(after.source, RadiusSource::Measured);
+    assert_eq!(after.corpus_size, 10);
+
+    for i in 10..12 {
+        insert_atom(&pool, &format!("g-{}", i), Some("proj_grow"), basis_vector(i)).await;
+    }
+    assert!(calibrator.calibrate_if_grown(&pool, &scope).await.unwrap().is_none(), "12 < 10 x 1.25");
+    insert_atom(&pool, "g-12", Some("proj_grow"), basis_vector(12)).await;
+    let (_, again) = calibrator.calibrate_if_grown(&pool, &scope).await.unwrap().expect("13 >= 12.5: re-measure");
+    assert_eq!(again.corpus_size, 13);
+}
+
+/// The project-scoped k-dist must be exact even when other projects' atoms
+/// crowd every neighbourhood. Through the HNSW index the ~40 nearest atoms
+/// hub-wide come back first and are only then filtered by project, so here the
+/// in-project neighbours would be missed entirely.
+#[serial]
+#[tokio::test]
+async fn project_kdist_is_exact_with_5000_foreign_atoms() {
+    let pool = setup_test_db().await;
+    sqlx::query(
+        "INSERT INTO projects (project_id, name, slug, created_at)
+         VALUES ('proj_exact', 'Exact', 'exact', NOW()) ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 30 project atoms spread over a small arc of a plane.
+    let project_vectors: Vec<Vec<f32>> = (0..30)
+        .map(|i| {
+            let theta = i as f64 * 0.02;
+            let mut v = vec![0.0f32; EMBEDDING_DIM];
+            v[0] = theta.cos() as f32;
+            v[1] = theta.sin() as f32;
+            v
+        })
+        .collect();
+    for (i, v) in project_vectors.iter().enumerate() {
+        insert_atom(&pool, &format!("x-{}", i), Some("proj_exact"), v.clone()).await;
+    }
+
+    // 5,000 foreign atoms, each a near-copy of a project atom, so every
+    // project atom's nearest hub-wide neighbours are all foreign.
+    let mut ids = Vec::new();
+    let mut vectors = Vec::new();
+    for j in 0..5000 {
+        let mut v = project_vectors[j % 30].clone();
+        v[2 + (j % 600)] = 1e-4 * (1 + j / 30) as f32;
+        ids.push(format!("foreign-{}", j));
+        vectors.push(Vector::from(v));
+    }
+    sqlx::query(
+        "INSERT INTO atoms (atom_id, type, domain, project_id, statement, conditions,
+                            author_agent_id, signature, embedding_status, embedding)
+         SELECT id, 'finding', 'calib', NULL, 'foreign', '{}', 'calib-agent',
+                decode('deadbeef', 'hex'), 'ready', emb
+         FROM UNNEST($1::text[], $2::vector[]) AS t(id, emb)",
+    )
+    .bind(&ids)
+    .bind(&vectors)
+    .execute(&pool)
+    .await
+    .expect("insert foreign atoms");
+    sqlx::query("ANALYZE atoms").execute(&pool).await.unwrap();
+
+    let k = 3;
+    let calibrator = RadiusCalibrator::new(config(|c| {
+        c.min_atoms = 10;
+        c.target_neighbours = k;
+        c.sample_size = 100_000;
+        c.min = 1e-9;
+        c.max = 2.0;
+    }));
+    let measured = calibrator
+        .measure(&pool, &RadiusScope::Project("proj_exact".into()))
+        .await
+        .unwrap();
+
+    // At this size the planner happens to prefer the project_id btree, which
+    // is exact anyway. With sorting discouraged it takes the HNSW index
+    // instead — where the old query found no in-project neighbour at all
+    // (sampled = 0). The measurement must not depend on that choice.
+    let url = env::var("DATABASE_URL").unwrap();
+    let hnsw_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            url.parse::<sqlx::postgres::PgConnectOptions>()
+                .unwrap()
+                .options([("enable_sort", "off")]),
+        )
+        .await
+        .unwrap();
+    let measured_hnsw = calibrator
+        .measure(&hnsw_pool, &RadiusScope::Project("proj_exact".into()))
+        .await
+        .unwrap();
+    assert_eq!(measured_hnsw.sampled, 30, "planner choice must not lose in-project neighbours");
+    assert!((measured_hnsw.radius - measured.radius).abs() < 1e-9);
+
+    // Brute force: k-th nearest other project atom for each, then the median.
+    let cosine = |a: &[f32], b: &[f32]| {
+        let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+        let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        1.0 - dot / (na * nb)
+    };
+    let mut kdist: Vec<f64> = project_vectors
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let mut d: Vec<f64> = project_vectors
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, b)| cosine(a, b))
+                .collect();
+            d.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            d[k - 1]
+        })
+        .collect();
+    kdist.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let n = kdist.len();
+    let median = if n % 2 == 0 { (kdist[n / 2 - 1] + kdist[n / 2]) / 2.0 } else { kdist[n / 2] };
+
+    assert_eq!(measured.corpus_size, 30);
+    assert_eq!(measured.sampled, 30, "every project atom must have a k-th in-project neighbour");
     assert!(
-        (inherited - 1.0).abs() < 1e-6,
-        "should inherit the global 1.0 rather than the 0.75 bootstrap, got {}",
-        inherited
+        (measured.radius - median).abs() < 1e-5,
+        "project k-dist {} != brute force {}",
+        measured.radius,
+        median
     );
 }
 

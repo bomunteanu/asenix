@@ -204,10 +204,10 @@ async fn main() -> anyhow::Result<()> {
         state.config.workers.bounty_sparse_region_max_atoms,
         state.radius_calibrator.clone(),
     );
-    let decay_worker = workers::decay::DecayWorker::new(
-        state.pool.clone(),
-        (*state.config).clone(),
-    );
+    // No decay worker: attraction decays per atom published, inside the
+    // embedding worker (see `decay_scope_attraction`). The old timer sweep
+    // counted per domain from a `last_activity_at` it never advanced, so it
+    // compounded, and in a short run it never fired at all.
     let lifecycle_worker = workers::lifecycle::LifecycleWorker::new(
         state.pool.clone(),
         crate::domain::lifecycle::LifecycleEvaluator::new(
@@ -228,15 +228,16 @@ async fn main() -> anyhow::Result<()> {
         let ct = cancel_token.clone();
         async move { claims_worker.start(ct).await }
     });
-    let bounty_handle = tokio::spawn({
-        let ct = cancel_token.clone();
-        async move { bounty_worker.start(bounty_interval, ct).await }
-    });
-    let decay_handle = tokio::spawn({
-        let ct = cancel_token.clone();
-        async move { decay_worker.start(ct).await }
-    });
-    let lifecycle_handle = tokio::spawn(lifecycle_worker.start());
+    let mut worker_handles = vec![embedding_handle, claims_handle];
+    if state.config.workers.bounty_enabled {
+        worker_handles.push(tokio::spawn({
+            let ct = cancel_token.clone();
+            async move { bounty_worker.start(bounty_interval, ct).await }
+        }));
+    } else {
+        tracing::info!("Bounty worker disabled (workers.bounty_enabled = false)");
+    }
+    worker_handles.push(tokio::spawn(lifecycle_worker.start()));
 
     // Measures the neighbourhood radius from the corpus so it never has to be
     // hand-tuned in config.toml. Runs once up front, then on a timer.
@@ -245,15 +246,19 @@ async fn main() -> anyhow::Result<()> {
         state.radius_calibrator.clone(),
         cancel_token.clone(),
     );
-    let calibration_handle = tokio::spawn(async move { calibration_worker.start().await });
+    worker_handles.push(tokio::spawn(async move { calibration_worker.start().await }));
 
-    let metrics_collector = metrics::collector::MetricsCollector::new(
-        state.pool.clone(),
-        state.config.workers.metrics_collection_interval_seconds,
-        cancel_token.clone(),
-        state.config.workers.frontier_diversity_k,
-    );
-    let metrics_handle = tokio::spawn(async move { metrics_collector.start().await });
+    if state.config.workers.metrics_collector_enabled {
+        let metrics_collector = metrics::collector::MetricsCollector::new(
+            state.pool.clone(),
+            state.config.workers.metrics_collection_interval_seconds,
+            cancel_token.clone(),
+            state.config.workers.frontier_diversity_k,
+        );
+        worker_handles.push(tokio::spawn(async move { metrics_collector.start().await }));
+    } else {
+        tracing::info!("Metrics collector disabled (workers.metrics_collector_enabled = false)");
+    }
 
     // Spawn MCP session cleanup (every 5 minutes)
     let session_store_sweep = state.session_store.clone();
@@ -289,6 +294,9 @@ async fn main() -> anyhow::Result<()> {
         // Which ablation arm a project is in. Owner-only: an agent that could
         // set its own arm could invalidate the experiment it is part of.
         .route("/projects/:project_id/survey-mode", put(api::projects::set_survey_mode))
+        // The objective the leaderboard and surrogate arms rank by and that
+        // drives attraction. Owner-only for the same reason as survey-mode.
+        .route("/projects/:project_id/objective", put(api::projects::set_objective))
         // Whether findings must attach the tree that produced them.
         .route("/projects/:project_id/require-capsules", put(api::projects::set_require_capsules))
         .route("/projects/:project_id/files/:filename",
@@ -313,6 +321,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/projects/:project_id/requirements", get(api::projects::get_requirements))
         .route("/projects/:project_id/seed-bounty", get(api::projects::get_seed_bounty))
         .route("/projects/:project_id/survey-mode", get(api::projects::get_survey_mode))
+        .route("/projects/:project_id/objective", get(api::projects::get_objective))
+        .route("/projects/:project_id/atoms", get(api::projects::list_atoms))
         .route("/projects/:project_id/progress", get(api::projects::get_progress))
         .route("/projects/:project_id/require-capsules", get(api::projects::get_require_capsules))
         .route("/projects/:project_id/files", get(api::projects::list_files))
@@ -349,18 +359,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-        .with_graceful_shutdown(shutdown_signal(
-            cancel_token,
-            vec![
-                embedding_handle,
-                claims_handle,
-                bounty_handle,
-                decay_handle,
-                lifecycle_handle,
-                metrics_handle,
-                calibration_handle,
-            ],
-        ))
+        .with_graceful_shutdown(shutdown_signal(cancel_token, worker_handles))
         .await?;
 
     tracing::info!("Clean shutdown completed");

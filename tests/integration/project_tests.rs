@@ -63,6 +63,7 @@ async fn setup_project_test_app() -> Router {
 
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string());
+    crate::assert_disposable_database(&database_url);
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
@@ -131,6 +132,8 @@ async fn setup_project_test_app() -> Router {
             put(api::projects::set_seed_bounty))
         .route("/projects/:project_id/files/:filename",
             put(api::projects::upload_file).delete(api::projects::delete_file))
+        .route("/projects/:project_id/objective",
+            put(api::projects::set_objective))
         .layer(axum::middleware::from_fn_with_state(
             shared.clone(),
             api::auth::owner_jwt_middleware,
@@ -151,7 +154,11 @@ async fn setup_project_test_app() -> Router {
         .route("/projects/:project_id/files",
             get(api::projects::list_files))
         .route("/projects/:project_id/files/:filename",
-            get(api::projects::get_file));
+            get(api::projects::get_file))
+        .route("/projects/:project_id/objective",
+            get(api::projects::get_objective))
+        .route("/projects/:project_id/atoms",
+            get(api::projects::list_atoms));
 
     Router::new()
         .merge(project_reads)
@@ -1301,4 +1308,140 @@ async fn test_missing_name_or_slug_in_create_is_400() {
     let (s3, _) = owner_post(&app, "/projects", &json!({})).await;
     assert!(s3 == StatusCode::BAD_REQUEST || s3 == StatusCode::UNPROCESSABLE_ENTITY,
         "empty body should be rejected, got {}", s3);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// OBJECTIVE AND COORDINATION STATE (stage 0)
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[serial]
+#[tokio::test]
+async fn test_objective_round_trip_and_owner_only() {
+    let app = setup_project_test_app().await;
+    let pid = create_project(&app, "Objective", "objective-proj").await;
+
+    // Defaults before anything is set.
+    let (status, body) = public_get(&app, &format!("/projects/{}/objective", pid)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["objective_metric"], "accuracy");
+    assert_eq!(body["objective_goal"], "maximize");
+
+    // Unauthenticated write is refused.
+    let (status, _) = http_req(
+        &app,
+        Method::PUT,
+        &format!("/projects/{}/objective", pid),
+        &[("content-type", "application/json")],
+        json!({"objective_metric": "loss", "objective_goal": "minimize"}).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = owner_put_json(
+        &app,
+        &format!("/projects/{}/objective", pid),
+        &json!({"objective_metric": "loss", "objective_goal": "minimize"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, body) = public_get(&app, &format!("/projects/{}/objective", pid)).await;
+    assert_eq!(body["objective_metric"], "loss");
+    assert_eq!(body["objective_goal"], "minimize");
+}
+
+#[serial]
+#[tokio::test]
+async fn test_objective_rejects_bad_goal_and_unknown_project() {
+    let app = setup_project_test_app().await;
+    let pid = create_project(&app, "Objective2", "objective-proj-2").await;
+
+    let (status, _) = owner_put_json(
+        &app,
+        &format!("/projects/{}/objective", pid),
+        &json!({"objective_metric": "loss", "objective_goal": "minimise"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a misspelt goal must not be stored");
+
+    let (status, _) = owner_put_json(
+        &app,
+        &format!("/projects/{}/objective", pid),
+        &json!({"objective_metric": "  ", "objective_goal": "minimize"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an empty metric must not be stored");
+
+    let (status, _) = owner_put_json(
+        &app,
+        "/projects/no-such-project/objective",
+        &json!({"objective_metric": "loss", "objective_goal": "minimize"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = public_get(&app, "/projects/no-such-project/objective").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[serial]
+#[tokio::test]
+async fn test_project_atoms_reports_pheromones_claims_pending_and_radius() {
+    let app = setup_project_test_app().await;
+    let pid = create_project(&app, "Atoms", "atoms-proj").await;
+
+    let pool = sqlx::PgPool::connect(&super::test_database_url()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO agents (agent_id, public_key, api_token, confirmed, created_at)
+         VALUES ('atoms-agent', 'k'::bytea, 'atoms-token', true, NOW())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (id, status, attraction) in [("ready-1", "ready", 0.7_f32), ("pending-1", "pending", 0.0)] {
+        sqlx::query(
+            "INSERT INTO atoms (atom_id, type, domain, project_id, statement, conditions, metrics,
+                                author_agent_id, signature, ph_attraction, ph_novelty, embedding_status)
+             VALUES ($1, 'finding', 'd', $2, $1, '{\"x\": 1}', '{\"loss\": 0.3}',
+                     'atoms-agent', decode('00','hex'), $3, 0.5, $4)",
+        )
+        .bind(id)
+        .bind(&pid)
+        .bind(attraction)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // One live claim, one expired-but-still-flagged-active claim: only the
+    // first is reported, matching what the survey score counts.
+    sqlx::query(
+        "INSERT INTO claims (claim_id, atom_id, agent_id, active, expires_at) VALUES
+           ('c-live', 'ready-1', 'atoms-agent', true, NOW() + INTERVAL '10 minutes'),
+           ('c-dead', 'ready-1', 'atoms-agent', true, NOW() - INTERVAL '1 minute')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, body) = public_get(&app, &format!("/projects/{}/atoms", pid)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], 1);
+    assert_eq!(body["atom_count"], 2);
+    // tests/test_config.toml pins the radius.
+    assert_eq!(body["radius"]["source"], "fixed");
+    assert_eq!(body["radius"]["radius"], 0.5);
+
+    let atoms = body["atoms"].as_array().unwrap();
+    let ready = atoms.iter().find(|a| a["atom_id"] == "ready-1").unwrap();
+    assert_eq!(ready["atom_type"], "finding");
+    assert_eq!(ready["conditions"]["x"], 1);
+    assert_eq!(ready["metrics"]["loss"], 0.3);
+    assert!((ready["pheromone"]["attraction"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+    assert_eq!(ready["active_claims"], 1);
+    assert_eq!(ready["embedding_status"], "ready");
+    assert!(ready["created_at"].is_string());
+
+    let (status, _) = public_get(&app, "/projects/no-such-project/atoms").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

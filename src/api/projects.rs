@@ -318,7 +318,7 @@ pub async fn delete_file(
 
 #[derive(Deserialize)]
 pub struct SetSurveyModeRequest {
-    /// One of `pheromone`, `random`, `independent`.
+    /// One of `pheromone`, `random`, `independent`, `surrogate`, `leaderboard`.
     pub survey_mode: String,
 }
 
@@ -428,4 +428,115 @@ pub async fn get_require_capsules(
     })?;
 
     Ok(Json(json!({ "project_id": project_id, "require_capsules": required })))
+}
+
+// ── objective ─────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SetObjectiveRequest {
+    /// Metric name in `atoms.metrics`, e.g. `val_loss`.
+    pub objective_metric: String,
+    /// `maximize` or `minimize`.
+    pub objective_goal: String,
+}
+
+/// PUT /projects/:project_id/objective
+///
+/// Owner-authenticated, like survey-mode: the objective decides what earns
+/// attraction and what the leaderboard and surrogate arms rank by, so an agent
+/// able to change it could change the experiment it is part of.
+pub async fn set_objective(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    Json(body): Json<SetObjectiveRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let goal: crate::domain::pheromone::ObjectiveGoal = body
+        .objective_goal
+        .parse()
+        .map_err(|e: String| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+
+    queries::set_project_objective(&state.pool, &project_id, body.objective_metric.trim(), goal)
+        .await
+        .map_err(err)?;
+
+    Ok(Json(json!({
+        "project_id":       project_id,
+        "objective_metric": body.objective_metric.trim(),
+        "objective_goal":   goal.as_str(),
+    })))
+}
+
+/// GET /projects/:project_id/objective
+pub async fn get_objective(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // 404 for an unknown project rather than the defaults
+    // `get_project_objective` serves to atoms outside any project.
+    queries::get_project(&state.pool, &project_id).await.map_err(err)?;
+    let (metric, goal) = queries::get_project_objective(&state.pool, Some(&project_id))
+        .await
+        .map_err(err)?;
+    Ok(Json(json!({
+        "project_id":       project_id,
+        "objective_metric": metric,
+        "objective_goal":   goal.as_str(),
+    })))
+}
+
+// ── coordination state ────────────────────────────────────────────────────────
+
+/// GET /projects/:project_id/atoms
+///
+/// Every live atom's coordination state, plus the project's neighbourhood
+/// radius and how many atoms the embedding worker has not finished. A
+/// simulation waits for `pending == 0` before reading pheromone values: the
+/// worker marks an atom `ready` only after its pheromone effects are written.
+pub async fn list_atoms(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    queries::get_project(&state.pool, &project_id).await.map_err(err)?;
+
+    let atoms = queries::list_project_atom_states(&state.pool, &project_id)
+        .await
+        .map_err(err)?;
+    let pending = queries::count_pending_embeddings(&state.pool, &project_id)
+        .await
+        .map_err(err)?;
+
+    let scope = crate::embedding::calibration::RadiusScope::Project(project_id.clone());
+    let (radius, source, calibration) = state.radius_calibrator.describe(&scope).await;
+
+    let items: Vec<Value> = atoms
+        .into_iter()
+        .map(|a| json!({
+            "atom_id":          a.atom_id,
+            "atom_type":        a.atom_type,
+            "conditions":       a.conditions,
+            "metrics":          a.metrics,
+            "pheromone": {
+                "novelty":      a.ph_novelty,
+                "attraction":   a.ph_attraction,
+                "repulsion":    a.ph_repulsion,
+                "disagreement": a.ph_disagreement,
+            },
+            "active_claims":    a.active_claims,
+            "embedding_status": a.embedding_status,
+            "created_at":       a.created_at,
+        }))
+        .collect();
+
+    Ok(Json(json!({
+        "project_id": project_id,
+        "radius": {
+            "radius":      radius,
+            "source":      source.as_str(),
+            "corpus_size": calibration.as_ref().map(|c| c.corpus_size),
+            "sampled":     calibration.as_ref().map(|c| c.sampled),
+        },
+        "pending": pending,
+        "atom_count": items.len(),
+        "atoms": items,
+    })))
 }

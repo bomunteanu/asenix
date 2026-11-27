@@ -89,6 +89,7 @@ async fn setup() -> Harness {
     let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         "postgres://asenix:asenix_password@localhost:5432/asenix_test".to_string()
     });
+    crate::assert_disposable_database(&database_url);
     let pool = sqlx::PgPool::connect(&database_url)
         .await
         .expect("Failed to connect to test database");

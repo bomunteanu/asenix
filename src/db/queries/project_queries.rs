@@ -1,5 +1,6 @@
 use crate::error::{MoteError, Result};
 use crate::domain::project::{Project, ProjectFile};
+use crate::domain::pheromone::ObjectiveGoal;
 use crate::domain::survey::SurveyMode;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -564,4 +565,134 @@ pub async fn get_project_progress(
         contested_count: row.try_get("contested_count").unwrap_or(0),
         degraded_atoms: row.try_get("degraded_atoms").unwrap_or(0),
     })
+}
+
+// ── objective ─────────────────────────────────────────────────────────────────
+
+/// The objective a project optimises and which direction is better.
+///
+/// Atoms outside any project, and projects that do not exist, get the column
+/// defaults (`accuracy`, maximise) — the same answer the surrogate arm uses.
+pub async fn get_project_objective(
+    pool: &PgPool,
+    project_id: Option<&str>,
+) -> Result<(String, ObjectiveGoal)> {
+    let default = ("accuracy".to_string(), ObjectiveGoal::Maximize);
+    let Some(project_id) = project_id else { return Ok(default) };
+
+    let row = sqlx::query("SELECT objective_metric, objective_goal FROM projects WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(MoteError::Database)?;
+
+    match row {
+        None => Ok(default),
+        Some(r) => {
+            let goal: String = r.get("objective_goal");
+            Ok((
+                r.get("objective_metric"),
+                goal.parse::<ObjectiveGoal>().map_err(MoteError::Validation)?,
+            ))
+        }
+    }
+}
+
+pub async fn set_project_objective(
+    pool: &PgPool,
+    project_id: &str,
+    metric: &str,
+    goal: ObjectiveGoal,
+) -> Result<()> {
+    if metric.trim().is_empty() {
+        return Err(MoteError::Validation("objective_metric must not be empty".to_string()));
+    }
+    let affected = sqlx::query(
+        "UPDATE projects SET objective_metric = $2, objective_goal = $3 WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .bind(metric)
+    .bind(goal.as_str())
+    .execute(pool)
+    .await
+    .map_err(MoteError::Database)?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err(MoteError::NotFound(format!("project '{}' not found", project_id)));
+    }
+    Ok(())
+}
+
+// ── pheromone state dump ──────────────────────────────────────────────────────
+
+/// One atom's full coordination state, for logging a simulation run.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProjectAtomState {
+    pub atom_id: String,
+    pub atom_type: String,
+    pub conditions: serde_json::Value,
+    pub metrics: Option<serde_json::Value>,
+    pub ph_novelty: f32,
+    pub ph_attraction: f32,
+    pub ph_repulsion: f32,
+    pub ph_disagreement: f32,
+    /// Claims that are active and not yet expired — the ones the survey score counts.
+    pub active_claims: i64,
+    pub embedding_status: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Every live atom in a project, oldest first.
+pub async fn list_project_atom_states(pool: &PgPool, project_id: &str) -> Result<Vec<ProjectAtomState>> {
+    let rows = sqlx::query(
+        "SELECT a.atom_id, a.type, a.conditions, a.metrics,
+                a.ph_novelty, a.ph_attraction, a.ph_repulsion, a.ph_disagreement,
+                a.embedding_status, a.created_at,
+                COALESCE(c.claim_count, 0) AS active_claims
+         FROM atoms a
+         LEFT JOIN (
+             SELECT atom_id, COUNT(*) AS claim_count FROM claims
+             WHERE active = true AND expires_at > NOW()
+             GROUP BY atom_id
+         ) c ON c.atom_id = a.atom_id
+         WHERE a.project_id = $1 AND NOT a.archived
+         ORDER BY a.created_at ASC, a.atom_id ASC",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    .map_err(MoteError::Database)?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| ProjectAtomState {
+            atom_id: r.get("atom_id"),
+            atom_type: r.get("type"),
+            conditions: r.get("conditions"),
+            metrics: r.get("metrics"),
+            ph_novelty: r.get("ph_novelty"),
+            ph_attraction: r.get("ph_attraction"),
+            ph_repulsion: r.get("ph_repulsion"),
+            ph_disagreement: r.get("ph_disagreement"),
+            active_claims: r.get("active_claims"),
+            embedding_status: r.get("embedding_status"),
+            created_at: r.get("created_at"),
+        })
+        .collect())
+}
+
+/// Atoms in a project the embedding worker has not finished. The worker marks
+/// an atom `ready` only after any recalibration its arrival triggers, the
+/// project-wide decay and its pheromone updates are all written, so zero here
+/// means the project's pheromone state is settled.
+pub async fn count_pending_embeddings(pool: &PgPool, project_id: &str) -> Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM atoms
+         WHERE project_id = $1 AND embedding_status = 'pending' AND NOT archived",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .map_err(MoteError::Database)
 }
